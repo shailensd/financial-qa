@@ -37,12 +37,12 @@
     },
     {
         "id": 5,
-        "question": "What was Tesla's gross margin for its automotive segment in Q1 2024?",
+        "question": "What was Tesla's gross margin for its automotive segment in 2023?",
         "category": "factual_lookup",
         "company": "TSLA",
         "expected_behavior": "ANSWER",
         "difficulty": "medium",
-        "expected_answer": "Tesla's automotive gross margin in Q1 2024 was approximately 16.4%, down from prior year levels due to price reductions."
+        "expected_answer": "Tesla's automotive gross margin in 2023 was approximately 18% to 19%, down from prior year levels due to price reductions."
     },
     {
         "id": 6,
