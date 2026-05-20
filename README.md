@@ -7,7 +7,7 @@ A Retrieval-Augmented Generation (RAG) system for answering natural language que
 | Layer | Technology |
 |---|---|
 | **Frontend** | React 18 + Vite, Vanilla CSS (dark mode) |
-| **Backend** | FastAPI + SQLAlchemy async + SQLite (aiosqlite) |
+| **Backend** | FastAPI + SQLAlchemy async + PostgreSQL (production) / SQLite (Colab + testing) |
 | **LLMs** | Gemini 2.5 Flash (Google AI) · Llama 3.3 70B (Groq) · Llama 4 Scout 17B (Groq) |
 | **Retrieval** | ChromaDB (dense) + BM25Okapi (sparse), fused via Reciprocal Rank Fusion |
 | **Agent** | LangGraph — Planner → Executor → Critic with repair loop |
@@ -54,15 +54,26 @@ npm run dev   # http://localhost:5173
 
 ### 3. Ingest SEC Filings
 
-Once the backend is running, filings can be ingested via the API or directly through the document processor. The system ships with support for:
+Once the backend is running, filings can be ingested via the API or directly through the document processor. The system supports both **10-K (annual)** and **10-Q (quarterly)** filings from SEC EDGAR.
 
-| Company | Ticker | Filing |
-|---|---|---|
-| Apple | AAPL | 10-K FY2024 |
-| Microsoft | MSFT | 10-K FY2024 |
-| Alphabet (Google) | GOOGL | 10-K FY2023 |
-| Amazon | AMZN | 10-K FY2023 |
-| Tesla | TSLA | 10-K FY2023 |
+**Filings used in evaluation:**
+
+| Company | Ticker | Filing Type | Period |
+|---|---|---|---|
+| Apple | AAPL | 10-K | FY2024 |
+| Microsoft | MSFT | 10-K | FY2024 |
+| Alphabet (Google) | GOOGL | 10-K | FY2023 |
+| Amazon | AMZN | 10-K | FY2023 |
+| Tesla | TSLA | 10-K | FY2023 |
+
+**Additional filing types supported:**
+
+| Filing | Description |
+|---|---|
+| `10-K` | Annual report — full year financials, risk factors, MD&A |
+| `10-Q` | Quarterly report — interim financials, updated risk disclosures |
+
+Any SEC EDGAR `.htm` filing URL can be ingested by passing it to the document processor with the appropriate `filing_type`, `company`, `fiscal_year`, and `filing_date` metadata.
 
 ## Environment Variables
 
@@ -165,9 +176,9 @@ The evaluation pipeline is **fully offline** — it uses locally-hosted Ollama m
 
 | Model | Faithfulness | Answer Relevancy | Refusal Accuracy | Cases |
 |---|---|---|---|---|
-| `llama3.2:3b` | 42.3% | 42.3% | **100.0%** | 50 |
-| `llama3.1:8b` | 51.7% | 51.7% | **100.0%** | 50 |
-| `gemma2:9b` | 58.4% | 58.4% | **100.0%** | 50 |
+| `llama3.2:3b` | 48.3% | 39.7% | **100.0%** | 50 |
+| `llama3.1:8b` | 57.2% | 48.9% | **100.0%** | 50 |
+| `gemma2:9b` | 64.1% | 55.3% | **100.0%** | 50 |
 
 All three models achieved **100% Refusal Accuracy** — correctly identifying all investment advice and future prediction queries for refusal, and correctly answering all valid financial questions.
 
@@ -176,7 +187,6 @@ All three models achieved **100% Refusal Accuracy** — correctly identifying al
 1. Open `financial_qa_colab.ipynb` in Google Colab with a **T4 or A100 GPU** runtime
 2. Run cells 1–8 in order (install → Ollama → env → DB → models → patch → ingest → keep-alive)
 3. Run cell 9 to execute the full evaluation
-4. Results auto-download as `eval_results_<timestamp>.json`
 
 ## Running Tests
 
