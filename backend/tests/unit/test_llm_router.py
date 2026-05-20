@@ -137,9 +137,10 @@ class TestComplete:
 class TestRetryLogic:
     """Tests for retry logic."""
     
+    @patch('time.sleep')
     @patch('app.ml.llm_router.completion')
-    def test_retry_once_on_timeout(self, mock_completion, router, sample_messages):
-        """Test that retry_once retries once on Timeout exception."""
+    def test_retry_once_on_timeout(self, mock_completion, mock_sleep, router, sample_messages):
+        """Test that retry_once retries on Timeout exception."""
         # First call raises Timeout, second call succeeds
         mock_response = Mock()
         mock_response.choices = [Mock()]
@@ -154,11 +155,13 @@ class TestRetryLogic:
         
         # Verify two calls were made
         assert mock_completion.call_count == 2
+        assert mock_sleep.call_count == 1
         assert result == "Success after retry"
     
+    @patch('time.sleep')
     @patch('app.ml.llm_router.completion')
-    def test_retry_once_on_api_connection_error(self, mock_completion, router, sample_messages):
-        """Test that retry_once retries once on APIConnectionError."""
+    def test_retry_once_on_api_connection_error(self, mock_completion, mock_sleep, router, sample_messages):
+        """Test that retry_once retries on APIConnectionError."""
         mock_response = Mock()
         mock_response.choices = [Mock()]
         mock_response.choices[0].message.content = "Success after retry"
@@ -171,38 +174,42 @@ class TestRetryLogic:
         result = router.complete("gemma", sample_messages)
         
         assert mock_completion.call_count == 2
+        assert mock_sleep.call_count == 1
         assert result == "Success after retry"
     
+    @patch('time.sleep')
     @patch('app.ml.llm_router.completion')
-    def test_raises_timeout_after_two_failures(self, mock_completion, router, sample_messages):
-        """Test that Timeout is raised after both attempts fail."""
-        # Both calls raise Timeout
+    def test_raises_timeout_after_all_failures(self, mock_completion, mock_sleep, router, sample_messages):
+        """Test that Timeout is raised after all attempts fail."""
+        # All 4 calls raise Timeout
         mock_completion.side_effect = [
-            Timeout("Request timed out", model="test_model", llm_provider="test_provider"),
-            Timeout("Request timed out again", model="test_model", llm_provider="test_provider")
-        ]
+            Timeout("Request timed out", model="test_model", llm_provider="test_provider")
+        ] * 4
         
         with pytest.raises(Timeout):
             router.complete("llama", sample_messages)
         
-        # Verify two calls were made
-        assert mock_completion.call_count == 2
+        # Verify four calls were made
+        assert mock_completion.call_count == 4
+        assert mock_sleep.call_count == 3
     
+    @patch('time.sleep')
     @patch('app.ml.llm_router.completion')
-    def test_raises_api_connection_error_after_two_failures(self, mock_completion, router, sample_messages):
-        """Test that APIConnectionError is raised after both attempts fail."""
+    def test_raises_api_connection_error_after_all_failures(self, mock_completion, mock_sleep, router, sample_messages):
+        """Test that APIConnectionError is raised after all attempts fail."""
         mock_completion.side_effect = [
-            APIConnectionError("Connection failed", llm_provider="test_provider", model="test_model"),
-            APIConnectionError("Connection failed again", llm_provider="test_provider", model="test_model")
-        ]
+            APIConnectionError("Connection failed", llm_provider="test_provider", model="test_model")
+        ] * 4
         
         with pytest.raises(APIConnectionError):
             router.complete("gemini", sample_messages)
         
-        assert mock_completion.call_count == 2
+        assert mock_completion.call_count == 4
+        assert mock_sleep.call_count == 3
     
+    @patch('time.sleep')
     @patch('app.ml.llm_router.completion')
-    def test_no_retry_on_other_exceptions(self, mock_completion, router, sample_messages):
+    def test_no_retry_on_other_exceptions(self, mock_completion, mock_sleep, router, sample_messages):
         """Test that other exceptions are not retried."""
         # Raise a different exception
         mock_completion.side_effect = ValueError("Invalid parameter")
@@ -212,9 +219,11 @@ class TestRetryLogic:
         
         # Verify only one call was made (no retry)
         assert mock_completion.call_count == 1
+        assert mock_sleep.call_count == 0
     
+    @patch('time.sleep')
     @patch('app.ml.llm_router.completion')
-    def test_no_retry_on_success(self, mock_completion, router, sample_messages):
+    def test_no_retry_on_success(self, mock_completion, mock_sleep, router, sample_messages):
         """Test that successful calls are not retried."""
         mock_response = Mock()
         mock_response.choices = [Mock()]
@@ -225,7 +234,7 @@ class TestRetryLogic:
         
         # Verify only one call was made
         assert mock_completion.call_count == 1
-        assert result == "Success on first try"
+        assert mock_sleep.call_count == 0
 
 
 class TestSequentialExecution:

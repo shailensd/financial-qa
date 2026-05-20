@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ragas import evaluate
 from ragas.metrics import faithfulness, answer_relevancy
 from datasets import Dataset
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
 from langchain_community.embeddings import HuggingFaceEmbeddings
 
 from app.agent.pipeline import run_agent_pipeline
@@ -105,8 +105,9 @@ class EvaluationRunner:
         
         logger.info(f"Starting evaluation for model={model} with {len(self.test_cases)} test cases")
         
-        # Initialize retriever
-        retriever = HybridRetriever(db_session_factory=self.db_session_factory)
+        # Initialize retriever with SessionLocal instead of get_db
+        from app.database import SessionLocal
+        retriever = HybridRetriever(db_session_factory=SessionLocal)
         await retriever.build_bm25_index()
         
         results = []
@@ -120,7 +121,8 @@ class EvaluationRunner:
         }
         
         # Create a database session for the evaluation
-        async with self.db_session_factory() as db:
+        from app.database import SessionLocal
+        async with SessionLocal() as db:
             for i, test_case in enumerate(self.test_cases, 1):
                 try:
                     logger.info(f"Running test case {i}/{len(self.test_cases)}: {test_case['question'][:50]}...")
@@ -218,10 +220,14 @@ class EvaluationRunner:
                 ragas_dataset = Dataset.from_dict(ragas_data)
                 
                 # Initialize LLM and embeddings for Ragas
-                # Use Gemini for evaluation (or the model being tested)
-                eval_llm = ChatGoogleGenerativeAI(
-                    model="gemini-2.5-flash",
-                    google_api_key=gemini_api_key
+                # Use Groq for evaluation (much faster and higher rate limits than Gemini free tier)
+                from langchain_groq import ChatGroq
+                from app.config import settings as app_settings
+                
+                eval_llm = ChatGroq(
+                    model="llama-3.3-70b-versatile",
+                    groq_api_key=app_settings.groq_api_key,
+                    temperature=0
                 )
                 eval_embeddings = HuggingFaceEmbeddings(
                     model_name="sentence-transformers/all-MiniLM-L6-v2"
@@ -273,7 +279,8 @@ class EvaluationRunner:
         )
         
         # Persist results to database
-        async with self.db_session_factory() as db:
+        from app.database import SessionLocal
+        async with SessionLocal() as db:
             # Persist per-case results
             for result in results:
                 if 'error' not in result:
@@ -322,7 +329,8 @@ class EvaluationRunner:
             Dictionary with aggregate metrics per model:
             - aggregates: List of aggregate records with model, faithfulness, answer_relevancy, etc.
         """
-        async with self.db_session_factory() as db:
+        from app.database import SessionLocal
+        async with SessionLocal() as db:
             aggregates = await crud.get_evaluation_aggregates(db=db, model_used=model)
             
             return {

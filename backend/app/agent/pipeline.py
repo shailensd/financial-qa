@@ -763,7 +763,7 @@ def critic_node(state: dict) -> dict:
 # and invoked through run_agent_pipeline().
 
 
-def memory_retrieve_node(state: AgentState) -> Dict[str, Any]:
+async def memory_retrieve_node(state: AgentState) -> Dict[str, Any]:
     """
     Memory retrieval node: fetches session context for Planner.
 
@@ -771,19 +771,15 @@ def memory_retrieve_node(state: AgentState) -> Dict[str, Any]:
     database via MemorySystem.retrieve(), then injects the result as
     memory_context into the agent state for the Planner.
     """
-    import asyncio
     session_id = state.get("session_id", "")
 
     if _current_db_factory is None:
         logger.warning("No db factory set for memory_retrieve_node; returning empty context")
         return {"memory_context": ""}
 
-    async def _run():
-        async with _current_db_factory() as db:
-            return await MemorySystem().retrieve(db=db, session_id=session_id)
-
     try:
-        memory_context = asyncio.get_event_loop().run_until_complete(_run())
+        async with _current_db_factory() as db:
+            memory_context = await MemorySystem().retrieve(db=db, session_id=session_id)
     except Exception as e:
         logger.error(f"memory_retrieve_node failed: {e}")
         memory_context = ""
@@ -792,13 +788,12 @@ def memory_retrieve_node(state: AgentState) -> Dict[str, Any]:
     return {"memory_context": memory_context}
 
 
-def memory_write_node(state: AgentState) -> Dict[str, Any]:
+async def memory_write_node(state: AgentState) -> Dict[str, Any]:
     """
     Memory write node: persists the current turn to the memory_summaries table.
 
     Delegates to MemorySystem.write() to store the raw turn data.
     """
-    import asyncio
     session_id     = state.get("session_id", "")
     query          = state.get("query", "")
     draft_response = state.get("draft_response", "")
@@ -808,7 +803,7 @@ def memory_write_node(state: AgentState) -> Dict[str, Any]:
         logger.warning("No db factory set for memory_write_node; skipping")
         return {"turn_count": turn_count}
 
-    async def _run():
+    try:
         async with _current_db_factory() as db:
             await MemorySystem().write(
                 db=db,
@@ -817,9 +812,6 @@ def memory_write_node(state: AgentState) -> Dict[str, Any]:
                 query=query,
                 response=draft_response,
             )
-
-    try:
-        asyncio.get_event_loop().run_until_complete(_run())
         logger.info(f"Memory written for session {session_id}, turn {turn_count}")
     except Exception as e:
         logger.error(f"memory_write_node failed: {e}")
@@ -827,13 +819,12 @@ def memory_write_node(state: AgentState) -> Dict[str, Any]:
     return {"turn_count": turn_count}
 
 
-def memory_summarizer_node(state: AgentState) -> Dict[str, Any]:
+async def memory_summarizer_node(state: AgentState) -> Dict[str, Any]:
     """
     Memory summarizer node: compresses the last 5 turns into a 150-word summary.
 
     Triggered when turn_count % 5 == 0. Delegates to MemorySystem.summarize().
     """
-    import asyncio
     session_id = state.get("session_id", "")
     turn_count = state.get("turn_count", 0)
 
@@ -846,12 +837,9 @@ def memory_summarizer_node(state: AgentState) -> Dict[str, Any]:
         gemini_api_key=state.get("gemini_api_key"),
     )
 
-    async def _run():
+    try:
         async with _current_db_factory() as db:
             await MemorySystem(llm_router=llm_router).summarize(db=db, session_id=session_id)
-
-    try:
-        asyncio.get_event_loop().run_until_complete(_run())
         logger.info(f"Memory summarized for session {session_id} at turn {turn_count}")
     except Exception as e:
         logger.error(f"memory_summarizer_node failed: {e}")

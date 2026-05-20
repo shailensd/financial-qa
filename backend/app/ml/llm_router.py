@@ -77,9 +77,9 @@ class LLMRouter:
     
     def _retry_once(self, model: str, messages: List[Dict[str, str]], **kwargs) -> str:
         """
-        Call LiteLLM with retry logic for timeout exceptions.
+        Call LiteLLM with retry logic for rate limit, timeout, and connection exceptions.
         
-        Attempts the call once, and if it times out, retries once more before raising.
+        Attempts the call up to 4 times with exponential backoff.
         
         Args:
             model: LiteLLM model string (e.g., "ollama/llama3.2:3b")
@@ -90,9 +90,11 @@ class LLMRouter:
             The model's response text
         
         Raises:
-            Timeout: If both attempts time out
-            APIConnectionError: If connection fails on both attempts
+            Exception: If all attempts fail
         """
+        import time
+        from litellm.exceptions import Timeout, APIConnectionError, RateLimitError
+        
         # Prepare kwargs for LiteLLM
         call_kwargs = {
             "model": model,
@@ -108,15 +110,33 @@ class LLMRouter:
         if "groq" in model and self.groq_api_key:
             call_kwargs["api_key"] = self.groq_api_key
         
-        # First attempt
-        try:
-            response = completion(**call_kwargs)
-            return response.choices[0].message.content
-        except (Timeout, APIConnectionError) as e:
-            # Retry once on timeout or connection error
+        max_retries = 3
+        base_delay = 2.0
+        
+        for attempt in range(max_retries + 1):
             try:
                 response = completion(**call_kwargs)
                 return response.choices[0].message.content
-            except (Timeout, APIConnectionError):
-                # Re-raise the original exception after retry fails
-                raise e
+            except (Timeout, APIConnectionError, RateLimitError) as e:
+                if attempt == max_retries:
+                    # Re-raise the original exception after all retries fail
+                    raise e
+                
+                # Calculate delay with exponential backoff
+                delay = base_delay * (2 ** attempt)
+                
+                # Optional: parse exact wait time from Groq RateLimitError message if present
+                if isinstance(e, RateLimitError):
+                    try:
+                        import re
+                        msg = str(e)
+                        match = re.search(r"try again in ([\d\.]+)s", msg)
+                        if match:
+                            delay = max(delay, float(match.group(1)) + 0.5)
+                    except Exception:
+                        pass
+                
+                import logging
+                logger = logging.getLogger(__name__)
+                logger.warning(f"LiteLLM call failed (attempt {attempt + 1}/{max_retries + 1}): {type(e).__name__} - {str(e)[:100]}. Retrying in {delay:.2f}s...")
+                time.sleep(delay)

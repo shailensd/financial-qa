@@ -48,6 +48,7 @@ chroma_db/
 
 # Jupyter notebooks (if used for experimentation)
 *.ipynb
+!financial_qa_colab.ipynb
 .ipynb_checkpoints/
 
 # Others
