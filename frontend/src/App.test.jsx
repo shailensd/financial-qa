@@ -1,179 +1,76 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import App from './App';
-import * as useQueryModule from './hooks/useQuery';
-import * as useSessionModule from './hooks/useSession';
+import * as api from './services/api';
 
-// ── Mock hooks ────────────────────────────────────────────────────────────────
+vi.mock('./services/api');
 
-vi.mock('./hooks/useQuery');
-vi.mock('./hooks/useSession');
+const COMPANY = { id: 1, name: 'Acme Robotics', ticker: 'ACME', document_count: 1, ready_document_count: 1 };
+const READY_DOC = { id: 10, title: 'Acme S-1', doc_type: 'S-1', filename: 's1.pdf', size_bytes: 1000, status: 'ready', progress: 1 };
 
-// ── Mock child components (keep tests focused on App logic) ───────────────────
-
-vi.mock('./components/QueryInput', () => ({
-  default: ({ sessionId, loading }) => (
-    <div data-testid="query-input">
-      QueryInput sid={sessionId} loading={loading.toString()}
-    </div>
-  ),
-}));
-
-vi.mock('./components/SessionContext', () => ({
-  default: () => <div data-testid="session-context">SessionContext</div>,
-}));
-
-vi.mock('./components/CitationList', () => ({
-  default: ({ citations }) => (
-    <div data-testid="citation-list">citations:{citations?.length ?? 0}</div>
-  ),
-}));
-
-vi.mock('./components/AgentTrace', () => ({
-  default: ({ agentTrace }) => (
-    <div data-testid="agent-trace">trace:{agentTrace ? 'yes' : 'no'}</div>
-  ),
-}));
-
-// ── Fixtures ──────────────────────────────────────────────────────────────────
-
-const BASE_QUERY = {
-  submit: vi.fn(),
-  loading: false,
-  error: null,
-  results: [],
-};
-
-const BASE_SESSION = {
-  sessionId: 'test-session-123',
-  memorySummary: null,
-  recentTurns: [],
-  refresh: vi.fn(),
-  loading: false,
-  error: null,
-};
-
-const MOCK_RESULT = {
-  model: 'gemini',
-  response_text: 'Apple revenue was $383B in FY2023.',
+const RESULT = {
+  model: 'fast',
+  mode: 'research',
+  response_text: 'Revenue grew 40% [S1].',
   confidence_score: 0.9,
   refusal_flag: false,
-  refusal_reason: null,
   repair_count: 0,
-  latency_ms: 1200,
-  citations: [{ chunk_id: 1, chunk_text: 'Net sales $383,285M', relevance_score: 0.95 }],
-  agent_trace: {
-    plan: [{ tool: 'LOOKUP', inputs: { entity: 'Apple', attribute: 'revenue' } }],
-    tool_results: [],
-    critic_verdict: 'approved',
-  },
+  latency_ms: 1500,
+  citations: [{ chunk_id: 5, chunk_text: 'Revenue grew 40% year over year.', source_id: 'S1', document_title: 'Acme S-1', page_number: 3 }],
+  agent_trace: { plan: [{ tool: 'LOOKUP', inputs: { query: 'revenue' } }], tool_results: [], critic_verdict: 'approved' },
 };
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
+beforeEach(() => {
+  localStorage.clear();
+  vi.mocked(api.getModels).mockResolvedValue({ default: 'fast', models: [{ id: 'fast', provider: 'groq', model: 'groq/x', available: true }] });
+  vi.mocked(api.listCompanies).mockResolvedValue([COMPANY]);
+  vi.mocked(api.listDocuments).mockResolvedValue([READY_DOC]);
+  vi.mocked(api.getSentiment).mockResolvedValue({ article_count: 0, articles: [], daily: [] });
+  vi.mocked(api.getHistory).mockResolvedValue({ turns: [] });
+  vi.mocked(api.submitQuery).mockResolvedValue({ results: [RESULT] });
+});
 
 describe('App', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    vi.spyOn(useQueryModule, 'default').mockReturnValue(BASE_QUERY);
-    vi.spyOn(useSessionModule, 'default').mockReturnValue(BASE_SESSION);
+  it('shows the onboarding state when there are no companies', async () => {
+    vi.mocked(api.listCompanies).mockResolvedValue([]);
+    render(<App />);
+    expect(await screen.findByText('Research a company from its own documents')).toBeInTheDocument();
   });
 
-  it('renders app header with product name', () => {
+  it('opens the first company and asks a company-scoped question', async () => {
     render(<App />);
-    expect(screen.getByText('FinDoc Intelligence')).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Acme Robotics' })).toBeInTheDocument();
+    const question = await screen.findByLabelText(/Ask about Acme Robotics/);
+    await waitFor(() => expect(screen.getByRole('button', { name: /Ask/ })).not.toBeDisabled());
+
+    fireEvent.change(question, { target: { value: 'How fast is revenue growing?' } });
+    fireEvent.click(screen.getByRole('button', { name: /Ask/ }));
+
+    await waitFor(() => expect(api.submitQuery).toHaveBeenCalled());
+    expect(api.submitQuery.mock.calls[0][0]).toMatchObject({ company_id: 1, query_text: 'How fast is revenue growing?', models: ['fast'] });
+    expect(api.submitQuery.mock.calls[0][0].session_id).toBe(localStorage.getItem('session_id:1'));
+
+    expect(await screen.findByText('Research brief')).toBeInTheDocument();
+    // Clicking the [S1] chip opens the cited passage.
+    fireEvent.click(screen.getByRole('button', { name: 'S1' }));
+    expect(await screen.findByText('Revenue grew 40% year over year.')).toBeInTheDocument();
   });
 
-  it('renders the session sidebar', () => {
+  it('shows query errors', async () => {
+    vi.mocked(api.submitQuery).mockRejectedValue({ message: 'Model unavailable' });
     render(<App />);
-    expect(screen.getByTestId('session-context')).toBeInTheDocument();
+    const question = await screen.findByLabelText(/Ask about/);
+    await waitFor(() => expect(screen.getByRole('button', { name: /Ask/ })).not.toBeDisabled());
+    fireEvent.change(question, { target: { value: 'q' } });
+    fireEvent.click(screen.getByRole('button', { name: /Ask/ }));
+    expect(await screen.findByText('Model unavailable')).toBeInTheDocument();
   });
 
-  it('renders QueryInput when sessionId is available', () => {
+  it('starts on the documents tab when nothing is uploaded', async () => {
+    vi.mocked(api.listCompanies).mockResolvedValue([{ ...COMPANY, document_count: 0, ready_document_count: 0 }]);
+    vi.mocked(api.listDocuments).mockResolvedValue([]);
     render(<App />);
-    const qi = screen.getByTestId('query-input');
-    expect(qi).toBeInTheDocument();
-    expect(qi).toHaveTextContent('test-session-123');
-  });
-
-  it('does NOT render QueryInput when sessionId is null', () => {
-    vi.spyOn(useSessionModule, 'default').mockReturnValue({
-      ...BASE_SESSION,
-      sessionId: null,
-    });
-    render(<App />);
-    expect(screen.queryByTestId('query-input')).not.toBeInTheDocument();
-  });
-
-  it('shows welcome empty state when there are no results', () => {
-    render(<App />);
-    expect(screen.getByText('Welcome to FinDoc Intelligence')).toBeInTheDocument();
-  });
-
-  it('shows loading indicator while query is running', () => {
-    vi.spyOn(useQueryModule, 'default').mockReturnValue({
-      ...BASE_QUERY,
-      loading: true,
-    });
-    render(<App />);
-    // The loading spinner / message should appear and the empty state should not
-    expect(screen.queryByText('Welcome to FinDoc Intelligence')).not.toBeInTheDocument();
-  });
-
-  it('shows an error banner when the query hook reports an error', () => {
-    vi.spyOn(useQueryModule, 'default').mockReturnValue({
-      ...BASE_QUERY,
-      error: new Error('LLM timeout'),
-    });
-    render(<App />);
-    expect(screen.getByText('LLM timeout')).toBeInTheDocument();
-  });
-
-  it('renders result cards when results are present', () => {
-    vi.spyOn(useQueryModule, 'default').mockReturnValue({
-      ...BASE_QUERY,
-      results: [MOCK_RESULT],
-    });
-    render(<App />);
-    // Response text should be visible inside the result card
-    expect(screen.getByText('Apple revenue was $383B in FY2023.')).toBeInTheDocument();
-  });
-
-  it('renders CitationList inside result card when citations exist and button is clicked', () => {
-    vi.spyOn(useQueryModule, 'default').mockReturnValue({
-      ...BASE_QUERY,
-      results: [MOCK_RESULT],
-    });
-    render(<App />);
-    const button = screen.getByText(/Citations \(1\)/);
-    fireEvent.click(button);
-    const cl = screen.getByTestId('citation-list');
-    expect(cl).toBeInTheDocument();
-    expect(cl).toHaveTextContent('citations:1');
-  });
-
-  it('renders AgentTrace inside result card when trace exists and button is clicked', () => {
-    vi.spyOn(useQueryModule, 'default').mockReturnValue({
-      ...BASE_QUERY,
-      results: [MOCK_RESULT],
-    });
-    render(<App />);
-    const button = screen.getByText(/Agent Trace/);
-    fireEvent.click(button);
-    expect(screen.getByTestId('agent-trace')).toHaveTextContent('trace:yes');
-  });
-
-  it('renders multiple result cards for multiple models', () => {
-    const results = [
-      { ...MOCK_RESULT, model: 'gemini' },
-      { ...MOCK_RESULT, model: 'llama', citations: [], agent_trace: null },
-    ];
-    vi.spyOn(useQueryModule, 'default').mockReturnValue({
-      ...BASE_QUERY,
-      results,
-    });
-    render(<App />);
-    // Both model labels should appear in the cards
-    expect(screen.getByText('Gemini 2.5 Flash')).toBeInTheDocument();
-    expect(screen.getByText('Llama 3.3 70B')).toBeInTheDocument();
+    expect(await screen.findByText('No documents yet.')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Documents (0)' })).toHaveAttribute('aria-selected', 'true');
   });
 });

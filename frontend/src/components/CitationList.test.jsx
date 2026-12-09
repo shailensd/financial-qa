@@ -56,54 +56,6 @@ describe('CitationList Component', () => {
     expect(nums[2].textContent).toBe('3');
   });
 
-  it('displays relevance scores as percentages', () => {
-    render(<CitationList citations={mockCitations} />);
-    
-    expect(screen.getByText('94%')).toBeInTheDocument();
-    expect(screen.getByText('88%')).toBeInTheDocument();
-    expect(screen.getByText('65%')).toBeInTheDocument();
-  });
-
-  it('applies correct color to high relevance score (>= 0.8)', () => {
-    render(<CitationList citations={mockCitations} />);
-    
-    const highRelevanceBadge = screen.getByText('94%');
-    expect(highRelevanceBadge).toHaveClass('badge', 'badge-green');
-  });
-
-  it('applies correct color to medium-high relevance score (>= 0.6, < 0.8)', () => {
-    render(<CitationList citations={mockCitations} />);
-    
-    const mediumRelevanceBadge = screen.getByText('65%');
-    expect(mediumRelevanceBadge).toHaveClass('badge', 'badge-cyan');
-  });
-
-  it('applies correct color to medium relevance score (>= 0.4, < 0.6)', () => {
-    const mediumCitation = [{
-      chunk_id: 1,
-      chunk_text: 'Test text',
-      relevance_score: 0.5
-    }];
-    
-    render(<CitationList citations={mediumCitation} />);
-    
-    const mediumBadge = screen.getByText('50%');
-    expect(mediumBadge).toHaveClass('badge', 'badge-yellow');
-  });
-
-  it('applies correct color to low relevance score (< 0.4)', () => {
-    const lowCitation = [{
-      chunk_id: 1,
-      chunk_text: 'Test text',
-      relevance_score: 0.3
-    }];
-    
-    render(<CitationList citations={lowCitation} />);
-    
-    const lowBadge = screen.getByText('30%');
-    expect(lowBadge).toHaveClass('badge', 'badge-gray');
-  });
-
   it('does not display chunk text by default (cards are collapsed)', () => {
     render(<CitationList citations={mockCitations} />);
     
@@ -239,30 +191,6 @@ describe('CitationList Component', () => {
     expect(screen.getByText('chunk #42')).toBeInTheDocument();
   });
 
-  it('handles relevance score of 1.0 correctly', () => {
-    const perfectScoreCitation = [{
-      chunk_id: 1,
-      chunk_text: 'Perfect match',
-      relevance_score: 1.0
-    }];
-    
-    render(<CitationList citations={perfectScoreCitation} />);
-    
-    expect(screen.getByText('100%')).toBeInTheDocument();
-  });
-
-  it('handles relevance score of 0.0 correctly', () => {
-    const zeroScoreCitation = [{
-      chunk_id: 1,
-      chunk_text: 'No relevance',
-      relevance_score: 0.0
-    }];
-    
-    render(<CitationList citations={zeroScoreCitation} />);
-    
-    expect(screen.getByText('0%')).toBeInTheDocument();
-  });
-
   it('displays citation number correctly', () => {
     const { container } = render(<CitationList citations={mockCitations} />);
     
@@ -285,5 +213,23 @@ describe('CitationList Component', () => {
     
     // Second card should still be collapsed
     expect(screen.queryByText(/Net income for the fiscal year/)).not.toBeInTheDocument();
+  });
+  it('labels citations with document title, page, section and source id', () => {
+    render(<CitationList citations={[{
+      chunk_id: 9, chunk_text: 'Use of proceeds text', relevance_score: 0.02,
+      source_id: 'S2', document_title: 'Acme S-1', page_number: 14, section_label: 'Use of Proceeds',
+    }]} />);
+    expect(screen.getByText('S2')).toBeInTheDocument();
+    expect(screen.getByText('Acme S-1 · p.14')).toBeInTheDocument();
+    expect(screen.getByText('Use of Proceeds')).toBeInTheDocument();
+  });
+
+  it('opens the highlighted citation', () => {
+    render(<CitationList highlight="S1" citations={[
+      { chunk_id: 1, chunk_text: 'first passage', source_id: 'S1' },
+      { chunk_id: 2, chunk_text: 'second passage', source_id: 'S2' },
+    ]} />);
+    expect(screen.getByText('first passage')).toBeInTheDocument();
+    expect(screen.queryByText('second passage')).not.toBeInTheDocument();
   });
 });

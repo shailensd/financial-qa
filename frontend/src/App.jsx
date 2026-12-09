@@ -1,30 +1,27 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import './App.css';
-import QueryInput from './components/QueryInput';
-import CitationList from './components/CitationList';
 import AgentTrace from './components/AgentTrace';
+import AnswerText from './components/AnswerText';
+import CitationList from './components/CitationList';
+import CompanySidebar from './components/CompanySidebar';
+import DocumentsPanel from './components/DocumentsPanel';
+import QueryInput from './components/QueryInput';
+import SentimentPanel from './components/SentimentPanel';
 import SessionContext from './components/SessionContext';
+import useCompanies from './hooks/useCompanies';
+import useDocuments from './hooks/useDocuments';
+import useModels from './hooks/useModels';
 import useQuery from './hooks/useQuery';
+import useSentiment from './hooks/useSentiment';
 import useSession from './hooks/useSession';
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
-const MODEL_META = {
-  llama:  { label: 'Llama 3.3 70B',    icon: '🦙', color: '#fb923c' },
-  gemma:  { label: 'Llama 4 Scout',    icon: '🔭', color: '#34d399' },
-  gemini: { label: 'Gemini 2.5 Flash', icon: '✨', color: '#60a5fa' },
-};
-
-function getModelMeta(model) {
-  return MODEL_META[model] || { label: model, icon: '🤖', color: '#a78bfa' };
-}
-
 function getConfidenceBadge(score) {
   if (score >= 0.8) return 'badge badge-green';
   if (score >= 0.5) return 'badge badge-yellow';
   return 'badge badge-red';
 }
 
-/* ── Small icon components ───────────────────────────────────────── */
 function IconDoc({ size = 16 }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
@@ -37,33 +34,10 @@ function IconDoc({ size = 16 }) {
   );
 }
 
-function IconChat({ size = 16 }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
-      stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z" />
-    </svg>
-  );
-}
-
-function IconAlertCircle({ size = 16 }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
-      stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-      <circle cx="12" cy="12" r="10" />
-      <line x1="12" y1="8" x2="12" y2="12" />
-      <line x1="12" y1="16" x2="12.01" y2="16" />
-    </svg>
-  );
-}
-
 function IconChevron({ open, size = 14 }) {
   return (
-    <svg
-      width={size} height={size} viewBox="0 0 24 24" fill="none"
-      stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"
-      className={`chevron${open ? ' open' : ''}`}
-    >
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className={`chevron${open ? ' open' : ''}`}>
       <path d="M6 9l6 6 6-6" />
     </svg>
   );
@@ -72,210 +46,233 @@ function IconChevron({ open, size = 14 }) {
 /* ── Result Card ─────────────────────────────────────────────────── */
 function ResultCard({ result }) {
   const [showCitations, setShowCitations] = useState(false);
-  const [showTrace, setShowTrace]         = useState(false);
-  const meta = getModelMeta(result.model);
+  const [showTrace, setShowTrace] = useState(false);
+  const [highlight, setHighlight] = useState(null);
 
-  const hasCitations = result.citations && result.citations.length > 0;
-  const hasTrace     = result.agent_trace != null;
+  const hasCitations = result.citations?.length > 0;
+  const onCite = (sid) => {
+    if (!sid.startsWith('S')) return;
+    setShowCitations(true);
+    setHighlight(sid);
+  };
 
   return (
     <div className="result-card animate-fade-in">
-      {/* Header */}
       <div className="result-card-header">
         <div className="model-name">
-          <div className="model-icon" style={{ background: `${meta.color}22` }}>
-            <span style={{ fontSize: 12 }}>{meta.icon}</span>
-          </div>
-          <span>{meta.label}</span>
+          <span>{result.model}</span>
+          {result.mode === 'research' && <span className="badge badge-cyan">Research brief</span>}
         </div>
-
-        {/* Confidence */}
-        {result.confidence_score != null && (
-          <span className={getConfidenceBadge(result.confidence_score)}>
-            {(result.confidence_score * 100).toFixed(0)}% conf
+        {!result.refusal_flag && result.confidence_score != null && (
+          <span className={getConfidenceBadge(result.confidence_score)} title="How well the answer is grounded in its sources">
+            {(result.confidence_score * 100).toFixed(0)}% grounded
           </span>
         )}
       </div>
 
-      {/* Badges row */}
       <div className="result-badges">
-        {!result.refusal_flag && result.repair_count === 0 && (
-          <span className="badge badge-green">✓ Approved</span>
-        )}
-        {result.repair_count > 0 && (
-          <span className="badge badge-orange">⚠ Repaired ×{result.repair_count}</span>
-        )}
-        {result.refusal_flag && (
-          <span className="badge badge-red">✗ Refused</span>
-        )}
-        {result.latency_ms != null && (
-          <span className="badge badge-gray">⚡ {(result.latency_ms / 1000).toFixed(1)}s</span>
-        )}
+        {result.refusal_flag && <span className="badge badge-orange">Declined</span>}
+        {result.repair_count > 0 && <span className="badge badge-orange">Self-corrected ×{result.repair_count}</span>}
+        {result.latency_ms != null && <span className="badge badge-gray">{(result.latency_ms / 1000).toFixed(1)}s</span>}
       </div>
 
-      {/* Response text */}
       <div className="result-body">
-        {result.response_text || <em style={{ color: 'var(--text-muted)' }}>No response</em>}
+        <AnswerText text={result.response_text} onCite={onCite} />
       </div>
 
-      {/* Footer with toggle buttons */}
-      {(hasCitations || hasTrace) && (
+      {(hasCitations || result.agent_trace) && (
         <div className="result-footer">
           {hasCitations && (
-            <button
-              className={`expand-btn${showCitations ? ' active' : ''}`}
-              onClick={() => setShowCitations(v => !v)}
-            >
-              <IconDoc size={12} />
-              Citations ({result.citations.length})
-              <IconChevron open={showCitations} size={11} />
+            <button className={`expand-btn${showCitations ? ' active' : ''}`} onClick={() => setShowCitations((v) => !v)}>
+              <IconDoc size={12} /> Sources ({result.citations.length}) <IconChevron open={showCitations} size={11} />
             </button>
           )}
-          {hasTrace && (
-            <button
-              className={`expand-btn${showTrace ? ' active' : ''}`}
-              onClick={() => setShowTrace(v => !v)}
-            >
-              <IconChat size={12} />
-              Agent Trace
-              <IconChevron open={showTrace} size={11} />
+          {result.agent_trace && (
+            <button className={`expand-btn${showTrace ? ' active' : ''}`} onClick={() => setShowTrace((v) => !v)}>
+              How it was answered <IconChevron open={showTrace} size={11} />
             </button>
           )}
         </div>
       )}
 
-      {/* Inline citation panel */}
       {hasCitations && showCitations && (
         <div style={{ borderTop: '1px solid var(--border)' }}>
-          <CitationList citations={result.citations} inline />
+          <CitationList citations={result.citations} inline highlight={highlight} />
         </div>
       )}
-
-      {/* Inline trace panel */}
-      {hasTrace && showTrace && (
+      {result.agent_trace && showTrace && (
         <div style={{ borderTop: '1px solid var(--border)' }}>
-          <AgentTrace agentTrace={result.agent_trace} inline />
+          <AgentTrace agentTrace={{ ...result.agent_trace, repair_count: result.repair_count }} inline />
         </div>
       )}
     </div>
   );
 }
 
-/* ── App ─────────────────────────────────────────────────────────── */
-function App() {
-  const { submit, loading, error, results } = useQuery();
-  const { sessionId }                       = useSession();
-  const [autoRefresh, setAutoRefresh]       = useState(false);
+/* ── Company workspace ───────────────────────────────────────────── */
+function CompanyWorkspace({ company, onCompanyChanged, onAsked, models, defaultModel }) {
+  const { sessionId } = useSession(company.id);
+  const { submit, clear, loading, error, results } = useQuery();
+  const docs = useDocuments(company.id, onCompanyChanged);
+  const sentiment = useSentiment(company.id);
+  const [tab, setTab] = useState(company.ready_document_count > 0 ? 'ask' : 'documents');
 
-  const handleQuerySubmit = async (payload) => {
-    await submit(payload);
-    setAutoRefresh(p => !p);
+  useEffect(() => { clear(); }, [company.id, clear]);
+
+  const readyCount = docs.documents.filter((d) => d.status === 'ready').length;
+  const processing = docs.documents.some((d) => d.status === 'queued' || d.status === 'processing');
+  const disabledReason = readyCount
+    ? ''
+    : processing ? 'Documents are still processing…' : 'Upload a document first.';
+
+  const ask = async (payload) => {
+    await submit({ ...payload, company_id: company.id });
+    onAsked();
   };
 
-  const hasResults = !loading && results.length > 0;
-
   return (
-    <div className="app-layout">
-      {/* ── Header ─────────────────────────────────────────────── */}
-      <header className="app-header">
-        <div className="header-logo">
-          <div className="logo-icon">
-            <IconDoc size={16} />
-          </div>
-          <div>
-            <div className="header-title">FinDoc Intelligence</div>
-            <div className="header-subtitle">SEC Filing Q&amp;A · Multi-Model</div>
+    <>
+      <div className="company-header">
+        <div>
+          <h1 className="company-title">{company.name}</h1>
+          <div className="panel-subtitle">
+            {company.ticker ? `${company.ticker} · ` : ''}{readyCount} document{readyCount === 1 ? '' : 's'} ready
+            {sentiment.data?.label ? ` · news sentiment ${sentiment.data.label}` : ''}
           </div>
         </div>
+        <div className="tabs" role="tablist">
+          {[['ask', 'Ask'], ['documents', `Documents (${docs.documents.length})`], ['news', 'News & sentiment']].map(([id, label]) => (
+            <button key={id} role="tab" aria-selected={tab === id} className={`tab${tab === id ? ' active' : ''}`} onClick={() => setTab(id)}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
 
-        <div className="header-spacer" />
-
-        {sessionId && (
-          <div className="session-badge">
-            <span className="session-dot" />
-            <span>Session</span>
-            <span style={{ color: 'var(--brand-400)' }}>
-              {sessionId.slice(0, 8)}…
-            </span>
-          </div>
-        )}
-      </header>
-
-      {/* ── Body ───────────────────────────────────────────────── */}
-      <div className="app-body">
-        {/* Sidebar */}
-        <aside className="sidebar">
-          <SessionContext autoRefresh={autoRefresh} />
-        </aside>
-
-        {/* Main */}
-        <main className="main-content">
-          {/* Error banner */}
-          {error && (
-            <div className="error-banner">
-              <IconAlertCircle size={15} />
-              <span>{error.message || 'An unexpected error occurred'}</span>
-            </div>
-          )}
-
-          {/* Query input */}
+      {tab === 'ask' && (
+        <>
           {sessionId && (
             <QueryInput
-              onSubmit={handleQuerySubmit}
+              onSubmit={ask}
               loading={loading}
               sessionId={sessionId}
+              companyName={company.name}
+              models={models}
+              defaultModel={defaultModel}
+              disabledReason={disabledReason}
             />
           )}
-
-          {/* Loading */}
+          {error && <div className="error-banner"><span>{error.message || 'An unexpected error occurred'}</span></div>}
           {loading && (
             <div className="loading-card">
               <div className="spinner" />
               <p style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-                Running multi-model inference…
+                Planning, searching the documents and checking the answer…
               </p>
             </div>
           )}
-
-          {/* Results grid */}
-          {hasResults && (
+          {!loading && results.length > 0 && (
             <div className="results-grid">
-              {results.map(result => (
-                <ResultCard key={result.model} result={result} />
-              ))}
+              {results.map((r) => <ResultCard key={r.model} result={r} />)}
             </div>
           )}
-
-          {/* Empty state */}
-          {!loading && results.length === 0 && !error && (
+          {!loading && results.length === 0 && !error && readyCount === 0 && (
             <div className="empty-state">
-              <div className="empty-icon">
-                <IconDoc size={28} />
-              </div>
-              <div>
-                <p style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)' }}>
-                  Welcome to FinDoc Intelligence
-                </p>
-                <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 6 }}>
-                  Select a company, choose your models, and ask a question about SEC filings.
-                </p>
-              </div>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center', marginTop: 4 }}>
-                {['What was Apple\'s FY2023 revenue?', 'Summarize Tesla\'s risk factors', 'NVDA gross margin trend'].map(ex => (
-                  <span key={ex} style={{
-                    padding: '4px 12px',
-                    background: 'rgba(99,102,241,0.08)',
-                    border: '1px solid rgba(99,102,241,0.2)',
-                    borderRadius: 8,
-                    fontSize: 12,
-                    color: 'var(--brand-400)',
-                    cursor: 'default',
-                  }}>
-                    {ex}
-                  </span>
-                ))}
-              </div>
+              <p style={{ fontSize: 14, color: 'var(--text-secondary)' }}>
+                {processing ? 'Your documents are being processed. This takes a minute or two for large filings.' : 'No documents yet.'}
+              </p>
+              {!processing && <button className="submit-btn" onClick={() => setTab('documents')}>Upload documents</button>}
             </div>
+          )}
+        </>
+      )}
+
+      {tab === 'documents' && (
+        <DocumentsPanel
+          company={company}
+          documents={docs.documents}
+          uploads={docs.uploads}
+          onUpload={docs.upload}
+          onDelete={docs.remove}
+          error={docs.error}
+        />
+      )}
+
+      {tab === 'news' && (
+        <SentimentPanel
+          company={company}
+          data={sentiment.data}
+          loading={sentiment.loading}
+          refreshing={sentiment.refreshing}
+          error={sentiment.error}
+          onRefresh={async () => { await sentiment.refresh(); onCompanyChanged(); }}
+        />
+      )}
+    </>
+  );
+}
+
+/* ── App ─────────────────────────────────────────────────────────── */
+function App() {
+  const companies = useCompanies();
+  const { available, defaultModel, error: modelsError } = useModels();
+  const [historyTick, setHistoryTick] = useState(0);
+
+  return (
+    <div className="app-layout">
+      <header className="app-header">
+        <div className="header-logo">
+          <div className="logo-icon"><IconDoc size={16} /></div>
+          <div>
+            <div className="header-title">FinDoc Intelligence</div>
+            <div className="header-subtitle">Research companies from their own filings and the news</div>
+          </div>
+        </div>
+        <div className="header-spacer" />
+      </header>
+
+      <div className="app-body">
+        <aside className="sidebar">
+          <CompanySidebar
+            companies={companies.companies}
+            selectedId={companies.selected?.id ?? null}
+            onSelect={companies.select}
+            onAdd={companies.add}
+            onDelete={companies.remove}
+            loading={companies.loading}
+          />
+          {companies.selected && (
+            <SessionContext key={companies.selected.id} companyId={companies.selected.id} autoRefresh={historyTick} />
+          )}
+        </aside>
+
+        <main className="main-content">
+          {(companies.error || modelsError) && (
+            <div className="error-banner">
+              <span>{(companies.error || modelsError).message}</span>
+            </div>
+          )}
+          {companies.selected ? (
+            <CompanyWorkspace
+              key={companies.selected.id}
+              company={companies.selected}
+              onCompanyChanged={companies.refresh}
+              onAsked={() => setHistoryTick((t) => t + 1)}
+              models={available}
+              defaultModel={defaultModel}
+            />
+          ) : (
+            !companies.loading && (
+              <div className="empty-state">
+                <div className="empty-icon"><IconDoc size={28} /></div>
+                <p style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)' }}>Research a company from its own documents</p>
+                <p style={{ fontSize: 13, color: 'var(--text-muted)', maxWidth: 460 }}>
+                  Add a company in the sidebar, upload its IPO prospectus, annual reports or other filings,
+                  then ask questions. Every answer cites the passages it relies on, and recent news sentiment
+                  is one click away.
+                </p>
+              </div>
+            )
           )}
         </main>
       </div>

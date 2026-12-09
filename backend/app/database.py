@@ -36,6 +36,17 @@ engine = create_async_engine(
     connect_args={"check_same_thread": False} if database_url.startswith("sqlite") else {},
 )
 
+if database_url.startswith("sqlite"):
+    from sqlalchemy import event
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable_sqlite_fks(dbapi_connection, _record):
+        # SQLite ignores ON DELETE CASCADE unless foreign keys are switched on.
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+
 # Create async session factory
 SessionLocal = async_sessionmaker(
     engine,

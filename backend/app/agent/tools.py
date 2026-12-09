@@ -1,409 +1,256 @@
 """
-Tool Registry for FinDoc Intelligence Agent.
+Agent tool registry: LOOKUP, CALCULATE, COMPARE, NEWS_SENTIMENT.
 
-This module defines the tool registry with input/output schemas, firing conditions,
-and execution logic for CALCULATE, LOOKUP, and COMPARE tools.
+All retrieval is scoped to a company the user has created. Tool outputs are
+plain JSON so they can be logged, shown in the Agent Trace and checked by the Critic.
 """
 
-import re
+import ast
 import logging
-from typing import Any, Dict, List, Optional
+import operator
+import re
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional
 
-from app.ml.hybrid_retrieval import HybridRetriever
+from app import crud
+from app.ml.hybrid_retrieval import HybridRetriever, ScoredChunk
 
 
 logger = logging.getLogger(__name__)
 
+LOOKUP_TOP_K = 3
 
-# Tool Registry with schemas and firing conditions
-TOOLS = {
-    "CALCULATE": {
-        "input_schema": {
-            "expression": str
-        },
-        "output_schema": {
-            "result": float
-        },
-        "firing_condition": "query contains numeric keywords",
-        "numeric_keywords": [
-            "revenue", "margin", "ratio", "growth", "percent",
-            "dollar", "million", "billion", "eps", "ebitda"
-        ]
-    },
+TOOLS: Dict[str, Dict[str, Any]] = {
     "LOOKUP": {
-        "input_schema": {
-            "entity": str,
-            "attribute": str
-        },
-        "output_schema": {
-            "chunk_text": str,
-            "chunk_id": int
-        },
-        "firing_condition": "always available"
+        "description": "Search the company's uploaded documents for passages about a topic.",
+        "input_schema": {"query": str},
+        "firing_condition": "always available",
+    },
+    "CALCULATE": {
+        "description": "Evaluate arithmetic on numbers taken from earlier tool results.",
+        "input_schema": {"expression": str},
+        "firing_condition": "query involves numbers (growth, margin, ratio, totals, ...)",
+        "numeric_keywords": [
+            "revenue", "margin", "ratio", "growth", "percent", "%", "dollar", "million", "billion",
+            "eps", "ebitda", "income", "loss", "cash", "debt", "valuation", "multiple", "total",
+            "average", "change", "increase", "decrease", "difference", "calculate", "how much",
+            "burn", "dilution", "proceeds", "shares", "price",
+        ],
     },
     "COMPARE": {
-        "input_schema": {
-            "entity1": str,
-            "period1": str,
-            "entity2": str,
-            "period2": str
-        },
-        "output_schema": {
-            "comparison_result": dict
-        },
-        "firing_condition": "query references 2 companies OR 2 fiscal periods"
-    }
+        "description": "Retrieve passages for two periods or two companies side by side.",
+        "input_schema": {"topic": str, "a": str, "b": str},
+        "firing_condition": "query compares two periods or two companies",
+    },
+    "NEWS_SENTIMENT": {
+        "description": "Recent news headlines and sentiment for the company.",
+        "input_schema": {},
+        "firing_condition": "query is about news, sentiment, outlook or investment merit",
+        "keywords": [
+            "news", "sentiment", "headline", "press", "media", "recent", "lately", "outlook",
+            "market", "investor", "invest", "investment", "buy", "sell", "hold", "worth",
+            "bull", "bear", "risk", "opinion", "perception", "reputation", "momentum",
+        ],
+    },
 }
+
+_COMPARE_RE = re.compile(r"\b(compare|comparison|versus|vs\.?|relative to|compared|difference between|than)\b", re.I)
+_YEAR_RE = re.compile(r"\b(?:fy\s*)?(?:19|20)\d{2}\b|\bq[1-4]\b", re.I)
+
+
+@dataclass
+class ToolContext:
+    """Everything a tool needs that isn't in its inputs."""
+    company_id: int
+    company_name: str
+    retriever: HybridRetriever
+    db_session_factory: Callable
+    calc_vars: Dict[str, float]
+
+
+# ----------------------------------------------------------------------------
+# Validation and firing restrictions
+# ----------------------------------------------------------------------------
+
+def normalize_inputs(tool_name: str, inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """Accept common LLM variations (e.g. legacy entity/attribute) and coerce to schema."""
+    inputs = dict(inputs or {})
+    if tool_name == "NEWS_SENTIMENT":
+        return {}
+    if tool_name == "LOOKUP" and "query" not in inputs:
+        parts = [str(inputs.get(k, "")) for k in ("entity", "attribute", "topic") if inputs.get(k)]
+        inputs = {"query": " ".join(parts)}
+    if tool_name == "COMPARE" and "topic" not in inputs and "entity1" in inputs:
+        inputs = {
+            "topic": str(inputs.get("attribute") or inputs.get("metric") or ""),
+            "a": f"{inputs.get('entity1', '')} {inputs.get('period1', '')}".strip(),
+            "b": f"{inputs.get('entity2', '')} {inputs.get('period2', '')}".strip(),
+        }
+    return inputs
 
 
 def validate_tool_inputs(tool_name: str, inputs: Dict[str, Any]) -> None:
-    """
-    Validate tool inputs against the tool's input schema.
-    
-    Args:
-        tool_name: Name of the tool (CALCULATE, LOOKUP, COMPARE)
-        inputs: Dictionary of input parameters
-    
-    Raises:
-        ValueError: If inputs don't match the schema
-    """
     if tool_name not in TOOLS:
         raise ValueError(f"Unknown tool: {tool_name}")
-    
     schema = TOOLS[tool_name]["input_schema"]
-    
-    # Check all required fields are present
-    for field_name, field_type in schema.items():
-        if field_name not in inputs:
-            raise ValueError(
-                f"Missing required field '{field_name}' for tool {tool_name}"
-            )
-        
-        # Validate type
-        if not isinstance(inputs[field_name], field_type):
-            raise ValueError(
-                f"Field '{field_name}' for tool {tool_name} must be of type {field_type.__name__}, "
-                f"got {type(inputs[field_name]).__name__}"
-            )
-    
-    # Check for unexpected fields
-    unexpected_fields = set(inputs.keys()) - set(schema.keys())
-    if unexpected_fields:
-        raise ValueError(
-            f"Unexpected fields for tool {tool_name}: {unexpected_fields}"
-        )
+    missing = set(schema) - set(inputs)
+    if missing:
+        raise ValueError(f"Missing required fields for {tool_name}: {missing}")
+    unexpected = set(inputs) - set(schema)
+    if unexpected:
+        raise ValueError(f"Unexpected fields for {tool_name}: {unexpected}")
+    for name, typ in schema.items():
+        if not isinstance(inputs[name], typ):
+            raise ValueError(f"Field '{name}' for {tool_name} must be {typ.__name__}")
+        if typ is str and not inputs[name].strip():
+            raise ValueError(f"Field '{name}' for {tool_name} must not be empty")
 
 
-def get_available_tools(query: str) -> List[str]:
-    """
-    Determine which tools are available based on query content and firing restrictions.
-    
-    Firing conditions:
-    - CALCULATE: fires when query contains numeric keywords
-    - LOOKUP: always available
-    - COMPARE: fires when query references 2 companies OR 2 fiscal periods
-    
-    Args:
-        query: User query text
-    
-    Returns:
-        List of available tool names
-    """
-    available_tools = []
-    query_lower = query.lower()
-    
-    # LOOKUP is always available
-    available_tools.append("LOOKUP")
-    
-    # CALCULATE: check for numeric keywords
-    numeric_keywords = TOOLS["CALCULATE"]["numeric_keywords"]
-    if any(keyword in query_lower for keyword in numeric_keywords):
-        available_tools.append("CALCULATE")
-    
-    # COMPARE: check for two companies or two fiscal periods
-    # Pattern for fiscal years: FY followed by 2 or 4 digits, or just 4-digit years
-    fiscal_year_pattern = r'\b(?:FY\s*)?(?:20\d{2}|19\d{2}|\d{2})\b'
-    fiscal_years = re.findall(fiscal_year_pattern, query, re.IGNORECASE)
-    
-    # Pattern for company names (simplified - looks for capitalized words or common company indicators)
-    # This is a heuristic; in production, you'd use NER or a company name database
-    company_indicators = ['inc', 'corp', 'corporation', 'company', 'ltd', 'llc']
-    
-    # Count potential company mentions (capitalized words that might be companies)
-    # or explicit company indicators
-    words = query.split()
-    potential_companies = []
-    for i, word in enumerate(words):
-        # Check if word starts with capital letter (potential company name)
-        if word and word[0].isupper() and len(word) > 1:
-            potential_companies.append(word)
-        # Check for company indicators
-        if word.lower() in company_indicators:
-            potential_companies.append(word)
-    
-    # Also check for common comparison words that suggest comparison
-    comparison_words = ['compare', 'versus', 'vs', 'vs.', 'compared to', 'difference between']
-    has_comparison_intent = any(comp_word in query_lower for comp_word in comparison_words)
-    
-    # Fire COMPARE if we detect 2+ fiscal years OR 2+ companies OR comparison intent with entities
-    if len(fiscal_years) >= 2 or len(set(potential_companies)) >= 2 or (has_comparison_intent and len(potential_companies) >= 1):
-        available_tools.append("COMPARE")
-    
-    return available_tools
+def get_available_tools(query: str, mode: str = "qa") -> List[str]:
+    q = query.lower()
+    tools = ["LOOKUP"]
+    if any(k in q for k in TOOLS["CALCULATE"]["numeric_keywords"]) or re.search(r"\d", q):
+        tools.append("CALCULATE")
+    if _COMPARE_RE.search(query) or len(set(m.lower() for m in _YEAR_RE.findall(query))) >= 2:
+        tools.append("COMPARE")
+    if mode == "research" or any(re.search(rf"\b{re.escape(k)}", q) for k in TOOLS["NEWS_SENTIMENT"]["keywords"]):
+        tools.append("NEWS_SENTIMENT")
+    return tools
 
 
-def _execute_calculate(inputs: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """
-    Execute CALCULATE tool: evaluate mathematical expression safely.
-    
-    Uses Python eval() with a restricted namespace containing only math operations.
-    No builtins are available to prevent code injection.
-    
-    Can optionally accept a context dictionary containing variables extracted from
-    previous tool results (e.g., numbers from LOOKUP results).
-    
-    Args:
-        inputs: Dictionary with 'expression' key
-        context: Optional dictionary of variables to make available in the expression
-    
-    Returns:
-        Dictionary with 'result' key containing float result
-    
-    Raises:
-        ValueError: If expression is invalid or evaluation fails
-    """
-    expression = inputs["expression"]
-    
-    # Create safe namespace with only math operations
-    # No builtins, no imports, only basic math
-    safe_namespace = {
-        "__builtins__": {},
-        # Math operations
-        "abs": abs,
-        "round": round,
-        "min": min,
-        "max": max,
-        "sum": sum,
-        "pow": pow,
-        # Allow basic arithmetic operators (handled by Python syntax)
+# ----------------------------------------------------------------------------
+# CALCULATE: safe arithmetic (no eval)
+# ----------------------------------------------------------------------------
+
+_BIN_OPS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.Pow: operator.pow, ast.Mod: operator.mod, ast.FloorDiv: operator.floordiv,
+}
+_UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+_FUNCS = {"abs": abs, "round": round, "min": min, "max": max, "sum": lambda *a: sum(a), "avg": lambda *a: sum(a) / len(a)}
+
+
+def safe_eval(expression: str, variables: Optional[Dict[str, float]] = None) -> float:
+    """Evaluate +,-,*,/,**,%, parentheses, numbers, known variables and a few functions."""
+    variables = variables or {}
+    cleaned = re.sub(r"(?<=\d),(?=\d{3}\b)", "", expression.replace("$", ""))
+    cleaned = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"(\1/100)", cleaned)
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except SyntaxError as e:
+        raise ValueError(f"Invalid expression: {expression}") from e
+
+    def ev(node):
+        if isinstance(node, ast.Expression):
+            return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return node.value
+        if isinstance(node, ast.Name):
+            if node.id in variables:
+                return variables[node.id]
+            raise ValueError(f"Unknown variable '{node.id}'")
+        if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+            left, right = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > 100:
+                raise ValueError("Exponent too large")
+            return _BIN_OPS[type(node.op)](left, right)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
+            return _UNARY_OPS[type(node.op)](ev(node.operand))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUNCS and not node.keywords:
+            return _FUNCS[node.func.id](*[ev(a) for a in node.args])
+        raise ValueError(f"Unsupported syntax in expression: {ast.dump(node)[:80]}")
+
+    try:
+        return float(ev(tree))
+    except ZeroDivisionError as e:
+        raise ValueError("Division by zero") from e
+
+
+# ----------------------------------------------------------------------------
+# Tool implementations
+# ----------------------------------------------------------------------------
+
+def _chunk_payload(c: ScoredChunk) -> Dict[str, Any]:
+    return {
+        "chunk_id": c.chunk_id,
+        "chunk_text": c.chunk_text,
+        "section": c.section_label,
+        "page": c.page_number,
+        "document": c.document_title,
+        "score": round(c.score, 4),
     }
-    
-    # Create local namespace with context variables (if provided)
-    local_namespace = {}
-    if context:
-        # Only allow numeric values in context to prevent code injection
-        for key, value in context.items():
-            if isinstance(value, (int, float)):
-                local_namespace[key] = value
-            else:
-                logger.warning(f"Skipping non-numeric context variable: {key}={value}")
-    
-    try:
-        # Evaluate expression in safe namespace with context variables
-        result = eval(expression, safe_namespace, local_namespace)
-        
-        # Convert result to float
-        result_float = float(result)
-        
-        return {"result": result_float}
-    
-    except Exception as e:
-        logger.error(f"CALCULATE tool failed for expression '{expression}': {e}")
-        raise ValueError(f"Failed to evaluate expression: {e}")
 
 
-def _execute_lookup(
-    inputs: Dict[str, Any],
-    retriever: HybridRetriever,
-    db: Optional[Any] = None
-) -> Dict[str, Any]:
+async def _lookup(inputs: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
+    chunks = await ctx.retriever.retrieve(inputs["query"], ctx.company_id, top_k=LOOKUP_TOP_K)
+    if not chunks:
+        raise ValueError(f"No passages found in {ctx.company_name}'s documents for: {inputs['query']}")
+    return {"chunks": [_chunk_payload(c) for c in chunks]}
+
+
+async def _resolve_company(name: str, ctx: ToolContext) -> tuple[int, str, str]:
     """
-    Execute LOOKUP tool: retrieve relevant chunk for entity/attribute query.
-    
-    Calls HybridRetriever.retrieve() and returns the top chunk.
-    
-    Args:
-        inputs: Dictionary with 'entity' and 'attribute' keys
-        retriever: HybridRetriever instance
-        db: Database session (optional, not used currently)
-    
-    Returns:
-        Dictionary with 'chunk_text' and 'chunk_id' keys
-    
-    Raises:
-        ValueError: If retrieval fails or no chunks found
+    If `name` starts with another known company's name, search that company;
+    otherwise treat `name` as a period/qualifier of the current company.
+    Returns (company_id, company_name, remaining_qualifier).
     """
-    entity = inputs["entity"]
-    attribute = inputs["attribute"]
-    
-    # Build query from entity and attribute
-    query = f"{entity} {attribute}"
-    
-    try:
-        # Retrieve chunks using hybrid retrieval
-        chunks = retriever.retrieve(query, top_k=1)
-        
-        if not chunks:
-            raise ValueError(f"No chunks found for query: {query}")
-        
-        # Return top chunk
-        top_chunk = chunks[0]
+    async with ctx.db_session_factory() as db:
+        companies = await crud.list_companies(db)
+    lowered = name.lower()
+    for company, _total, _ready in sorted(companies, key=lambda r: -len(r[0].name)):
+        for alias in filter(None, [company.name, company.ticker]):
+            if lowered.startswith(alias.lower()):
+                return company.id, company.name, name[len(alias):].strip()
+    return ctx.company_id, ctx.company_name, name
+
+
+async def _compare(inputs: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
+    sides = {}
+    for key in ("a", "b"):
+        company_id, company_name, qualifier = await _resolve_company(inputs[key], ctx)
+        query = f"{inputs['topic']} {qualifier}".strip()
+        chunks = await ctx.retriever.retrieve(query, company_id, top_k=2)
+        sides[key] = {
+            "label": inputs[key],
+            "company": company_name,
+            "chunks": [_chunk_payload(c) for c in chunks],
+        }
+    if not sides["a"]["chunks"] and not sides["b"]["chunks"]:
+        raise ValueError(f"No passages found for comparison on '{inputs['topic']}'")
+    return {"topic": inputs["topic"], "a": sides["a"], "b": sides["b"]}
+
+
+async def _calculate(inputs: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
+    result = safe_eval(inputs["expression"], ctx.calc_vars)
+    return {"expression": inputs["expression"], "result": result}
+
+
+async def _news_sentiment(inputs: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
+    from app.models import Company
+    from app.services.news import aggregate_sentiment, format_sentiment_for_agent
+
+    async with ctx.db_session_factory() as db:
+        company = await db.get(Company, ctx.company_id)
+        articles = await crud.list_news(db, ctx.company_id, limit=25)
+        snap = aggregate_sentiment(articles)
         return {
-            "chunk_text": top_chunk.chunk_text,
-            "chunk_id": top_chunk.chunk_id
+            "text": format_sentiment_for_agent(company, articles),
+            "score": snap.score,
+            "label": snap.label,
+            "article_count": snap.article_count,
+            "refreshed_at": company.news_refreshed_at.isoformat() if company.news_refreshed_at else None,
         }
-    
-    except Exception as e:
-        logger.error(f"LOOKUP tool failed for entity='{entity}', attribute='{attribute}': {e}")
-        raise ValueError(f"Failed to retrieve chunks: {e}")
 
 
-def _execute_compare(
-    inputs: Dict[str, Any],
-    retriever: HybridRetriever,
-    db: Optional[Any] = None
-) -> Dict[str, Any]:
-    """
-    Execute COMPARE tool: compare two entities/periods.
-    
-    Calls LOOKUP for both entity/period pairs, extracts numeric values,
-    and computes delta.
-    
-    Args:
-        inputs: Dictionary with 'entity1', 'period1', 'entity2', 'period2' keys
-        retriever: HybridRetriever instance
-        db: Database session (optional, not used currently)
-    
-    Returns:
-        Dictionary with 'comparison_result' containing both lookups and delta
-    
-    Raises:
-        ValueError: If lookup or comparison fails
-    """
-    entity1 = inputs["entity1"]
-    period1 = inputs["period1"]
-    entity2 = inputs["entity2"]
-    period2 = inputs["period2"]
-    
-    try:
-        # Lookup first entity/period
-        query1 = f"{entity1} {period1}"
-        chunks1 = retriever.retrieve(query1, top_k=1)
-        
-        if not chunks1:
-            raise ValueError(f"No chunks found for {entity1} {period1}")
-        
-        # Lookup second entity/period
-        query2 = f"{entity2} {period2}"
-        chunks2 = retriever.retrieve(query2, top_k=1)
-        
-        if not chunks2:
-            raise ValueError(f"No chunks found for {entity2} {period2}")
-        
-        # Extract numeric values from chunk texts
-        # Look for numbers in the format: $123.45, 123.45, 123,456.78, etc.
-        # Pattern captures numbers with optional $ prefix, commas, and decimals
-        number_pattern = r'\$?\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)'
-        
-        numbers1 = re.findall(number_pattern, chunks1[0].chunk_text)
-        numbers2 = re.findall(number_pattern, chunks2[0].chunk_text)
-        
-        # Convert largest found number to float (remove commas)
-        # Use largest to prefer main financial figures over years/dates
-        value1 = None
-        if numbers1:
-            # Convert all numbers and pick the largest
-            parsed_numbers = [float(n.replace(',', '')) for n in numbers1]
-            value1 = max(parsed_numbers)
-        
-        value2 = None
-        if numbers2:
-            # Convert all numbers and pick the largest
-            parsed_numbers = [float(n.replace(',', '')) for n in numbers2]
-            value2 = max(parsed_numbers)
-        
-        # Compute delta if both values found
-        delta = None
-        if value1 is not None and value2 is not None:
-            delta = value2 - value1
-        
-        # Build comparison result
-        comparison_result = {
-            "entity1": {
-                "entity": entity1,
-                "period": period1,
-                "chunk_text": chunks1[0].chunk_text,
-                "chunk_id": chunks1[0].chunk_id,
-                "value": value1
-            },
-            "entity2": {
-                "entity": entity2,
-                "period": period2,
-                "chunk_text": chunks2[0].chunk_text,
-                "chunk_id": chunks2[0].chunk_id,
-                "value": value2
-            },
-            "delta": delta
-        }
-        
-        return {"comparison_result": comparison_result}
-    
-    except Exception as e:
-        logger.error(
-            f"COMPARE tool failed for {entity1}/{period1} vs {entity2}/{period2}: {e}"
-        )
-        raise ValueError(f"Failed to compare entities: {e}")
+_DISPATCH = {
+    "LOOKUP": _lookup,
+    "COMPARE": _compare,
+    "CALCULATE": _calculate,
+    "NEWS_SENTIMENT": _news_sentiment,
+}
 
 
-def execute_tool(
-    tool_name: str,
-    inputs: Dict[str, Any],
-    retriever: HybridRetriever,
-    db: Optional[Any] = None,
-    context: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
-    """
-    Dispatcher function to execute a tool by name.
-    
-    Validates inputs, executes the appropriate tool function, and returns results.
-    Tool execution errors are logged and re-raised.
-    
-    Args:
-        tool_name: Name of the tool to execute (CALCULATE, LOOKUP, COMPARE)
-        inputs: Dictionary of input parameters
-        retriever: HybridRetriever instance for LOOKUP and COMPARE
-        db: Database session (optional)
-        context: Optional context dictionary for CALCULATE (variables from previous tools)
-    
-    Returns:
-        Dictionary containing tool execution results
-    
-    Raises:
-        ValueError: If tool is unknown, inputs are invalid, or execution fails
-    """
-    # Validate tool name
-    if tool_name not in TOOLS:
-        raise ValueError(f"Unknown tool: {tool_name}")
-    
-    # Validate inputs against schema
+async def execute_tool(tool_name: str, inputs: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
+    inputs = normalize_inputs(tool_name, inputs)
     validate_tool_inputs(tool_name, inputs)
-    
-    # Execute appropriate tool
-    try:
-        if tool_name == "CALCULATE":
-            return _execute_calculate(inputs, context)
-        
-        elif tool_name == "LOOKUP":
-            return _execute_lookup(inputs, retriever, db)
-        
-        elif tool_name == "COMPARE":
-            return _execute_compare(inputs, retriever, db)
-        
-        else:
-            # Should never reach here due to validation above
-            raise ValueError(f"Tool {tool_name} not implemented")
-    
-    except Exception as e:
-        logger.error(f"Tool execution failed for {tool_name}: {e}")
-        # Re-raise to allow caller to handle
-        raise
+    return await _DISPATCH[tool_name](inputs, ctx)

@@ -1,339 +1,253 @@
 """
-Document processor for FinDoc Intelligence.
+Document parsing and chunking for user-uploaded filings.
 
-This module handles parsing, chunking, embedding, and ingestion of SEC filings
-(10-K and 10-Q documents) into the PostgreSQL database and ChromaDB vector store.
+Supports PDF, HTML/HTM (e.g. SEC EDGAR downloads) and plain text/markdown.
+Large documents such as S-1/F-1 IPO prospectuses are handled page by page;
+section headings ("RISK FACTORS", "USE OF PROCEEDS", "Item 7. ...") are
+tracked so every chunk carries a section label and a page number.
 """
 
+import io
 import re
-from typing import List, Optional
 from dataclasses import dataclass
 from pathlib import Path
-
-import chromadb
-from bs4 import BeautifulSoup
-from sentence_transformers import SentenceTransformer
-from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Iterable, List, Optional, Tuple
 
 from app.config import settings
-from app.crud import create_document, create_chunk
 
 
-@dataclass
-class RawSection:
-    """
-    Represents a parsed section from a document.
-    
-    Attributes:
-        section_label: Section identifier (e.g., "Item 7. MD&A")
-        text: Raw text content of the section
-        page_number: Estimated page number
-    """
-    section_label: str
-    text: str
-    page_number: int
+SUPPORTED_EXTENSIONS = {".pdf", ".html", ".htm", ".txt", ".md"}
+
+# Characters per "page" for formats without real pages (HTML/TXT).
+_CHARS_PER_PAGE = 3000
+
+# Well-known headings in prospectuses and periodic reports.
+_KNOWN_HEADINGS = [
+    "prospectus summary", "summary", "the offering", "risk factors", "use of proceeds",
+    "dividend policy", "capitalization", "dilution", "selected financial data",
+    "selected consolidated financial data", "summary consolidated financial data",
+    "management's discussion and analysis", "business", "management",
+    "executive compensation", "certain relationships and related party transactions",
+    "principal stockholders", "principal and selling stockholders", "description of capital stock",
+    "shares eligible for future sale", "underwriting", "legal matters", "experts",
+    "index to financial statements", "index to consolidated financial statements",
+    "notes to consolidated financial statements", "quantitative and qualitative disclosures about market risk",
+    "legal proceedings", "properties", "market for registrant's common equity",
+    "financial statements and supplementary data", "controls and procedures",
+]
+_ITEM_RE = re.compile(r"^\s*item\s+\d+[a-z]?\s*[\.:\-–—]?\s*(.{0,90})$", re.IGNORECASE)
+
+
+class UnsupportedDocumentError(ValueError):
+    pass
 
 
 @dataclass
 class ChunkData:
-    """
-    Represents a chunk with metadata before database persistence.
-    
-    Attributes:
-        chunk_text: Text content of the chunk
-        section_label: Section identifier from parent section
-        chunk_index: Position within document
-        page_number: Estimated page number
-    """
     chunk_text: str
     section_label: str
     chunk_index: int
     page_number: int
 
 
-class DocumentProcessor:
-    """
-    Processes SEC filings through parse → chunk → embed → ingest pipeline.
-    
-    The processor:
-    1. Parses plain-text 10-K/10-Q files by section headers
-    2. Chunks sections using sliding window (800 words, 200-word overlap)
-    3. Generates embeddings using sentence-transformers all-MiniLM-L6-v2
-    4. Persists chunks to PostgreSQL and embeddings to ChromaDB
-    """
-    
-    def __init__(self):
-        """Initialize the document processor with embedding model and ChromaDB client."""
-        # Load sentence-transformers model for embeddings
-        self.embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
-        
-        # Initialize ChromaDB client
-        self.chroma_client = chromadb.PersistentClient(path=settings.chroma_persist_dir)
-        
-        # Get or create collection for document embeddings
-        self.collection = self.chroma_client.get_or_create_collection(
-            name="document_chunks",
-            metadata={"hnsw:space": "cosine"}  # Use cosine similarity
+@dataclass
+class ParsedDocument:
+    pages: List[str]
+
+    @property
+    def page_count(self) -> int:
+        return len(self.pages)
+
+    @property
+    def char_count(self) -> int:
+        return sum(len(p) for p in self.pages)
+
+
+# ----------------------------------------------------------------------------
+# Parsing
+# ----------------------------------------------------------------------------
+
+def parse_bytes(data: bytes, filename: str) -> ParsedDocument:
+    """Extract per-page text from an uploaded file."""
+    ext = Path(filename).suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise UnsupportedDocumentError(
+            f"Unsupported file type '{ext or filename}'. Supported: {', '.join(sorted(SUPPORTED_EXTENSIONS))}"
         )
-    
-    def parse(self, file_path: str) -> List[RawSection]:
-        r"""
-        Parse a SEC filing (HTML or plain-text) into sections.
-        
-        For HTML files, cleans HTML tags using BeautifulSoup before processing.
-        Splits document by section headers matching "Item \d+" pattern.
-        Estimates page numbers based on character offset (assuming ~3000 chars/page).
-        
-        Args:
-            file_path: Path to HTML or plain-text 10-K or 10-Q file
-        
-        Returns:
-            List of RawSection objects with section_label, text, and page_number
-        
-        Raises:
-            FileNotFoundError: If file_path does not exist
-            IOError: If file cannot be read
-        """
-        file_path_obj = Path(file_path)
-        if not file_path_obj.exists():
-            raise FileNotFoundError(f"Document file not found: {file_path}")
-        
-        # Read entire document
-        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-            raw_content = f.read()
-        
-        # Clean HTML if file is HTML format
-        if file_path.lower().endswith(('.html', '.htm')):
-            soup = BeautifulSoup(raw_content, 'lxml')
-            # Extract text, preserving some structure with spaces
-            content = soup.get_text(separator=' ', strip=True)
+
+    if ext == ".pdf":
+        pages = _parse_pdf(data)
+    elif ext in (".html", ".htm"):
+        pages = _paginate(_html_to_text(data.decode("utf-8", errors="ignore")))
+    else:
+        pages = _paginate(data.decode("utf-8", errors="ignore"))
+
+    pages = [_normalize_whitespace(p) for p in pages]
+    if not any(p.strip() for p in pages):
+        raise UnsupportedDocumentError(
+            "No text could be extracted. Scanned/image-only PDFs need OCR before upload."
+        )
+    return ParsedDocument(pages=pages)
+
+
+def _parse_pdf(data: bytes) -> List[str]:
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(io.BytesIO(data))
+    except Exception as e:  # pypdf raises a variety of errors for broken files
+        raise UnsupportedDocumentError(f"Could not read PDF: {e}") from e
+    if reader.is_encrypted:
+        try:
+            reader.decrypt("")
+        except Exception as e:
+            raise UnsupportedDocumentError("PDF is password-protected") from e
+    pages = []
+    for page in reader.pages:
+        try:
+            pages.append(page.extract_text() or "")
+        except Exception:
+            pages.append("")
+    return pages
+
+
+def _html_to_text(html: str) -> str:
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "lxml")
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    # Keep block structure so headings land on their own lines.
+    return soup.get_text(separator="\n")
+
+
+def _paginate(text: str) -> List[str]:
+    """Split page-less text into ~3000-char pages on line boundaries."""
+    pages, current, size = [], [], 0
+    for line in text.splitlines():
+        current.append(line)
+        size += len(line) + 1
+        if size >= _CHARS_PER_PAGE:
+            pages.append("\n".join(current))
+            current, size = [], 0
+    if current:
+        pages.append("\n".join(current))
+    return pages or [""]
+
+
+def _normalize_whitespace(text: str) -> str:
+    text = text.replace("\xa0", " ")
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    # collapse runs of blank lines
+    out, blank = [], False
+    for line in lines:
+        if not line:
+            if not blank:
+                out.append("")
+            blank = True
         else:
-            content = raw_content
-        
-        # Split by section headers (e.g., "Item 1.", "Item 7.", "Item 1A.")
-        # Pattern matches: "Item" followed by digits and optional letter, followed by period or colon
-        section_pattern = re.compile(r'(Item\s+\d+[A-Za-z]?[\.:])', re.IGNORECASE)
-        
-        sections = []
-        matches = list(section_pattern.finditer(content))
-        
-        if not matches:
-            # No section headers found - treat entire document as one section
-            sections.append(RawSection(
-                section_label="Full Document",
-                text=content,
-                page_number=1
+            out.append(line)
+            blank = False
+    return "\n".join(out).strip()
+
+
+# ----------------------------------------------------------------------------
+# Section detection
+# ----------------------------------------------------------------------------
+
+_SMALL_WORDS = {"a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with"}
+
+
+def _heading_case(text: str) -> str:
+    """Title-case an ALL-CAPS heading: "MANAGEMENT'S DISCUSSION OF RISK" -> "Management's Discussion of Risk"."""
+    words = text.lower().split()
+    return " ".join(
+        w if i and w in _SMALL_WORDS else w[:1].upper() + w[1:]
+        for i, w in enumerate(words)
+    )
+
+
+def detect_heading(line: str) -> Optional[str]:
+    """Return a section label if `line` looks like a section heading."""
+    stripped = line.strip().strip(".:").strip()
+    if not stripped or len(stripped) > 100:
+        return None
+
+    m = _ITEM_RE.match(stripped)
+    if m:
+        return stripped[:100]
+
+    lowered = stripped.lower().replace("’", "'")
+    if lowered in _KNOWN_HEADINGS:
+        return _heading_case(stripped) if stripped.isupper() else stripped
+
+    # Short ALL-CAPS lines are usually headings in prospectuses.
+    letters = [c for c in stripped if c.isalpha()]
+    if (
+        len(letters) >= 6
+        and stripped.isupper()
+        and len(stripped.split()) <= 10
+        and not re.search(r"\d{3,}", stripped)  # skip table rows full of numbers
+    ):
+        return _heading_case(stripped)
+    return None
+
+
+# ----------------------------------------------------------------------------
+# Chunking
+# ----------------------------------------------------------------------------
+
+def _iter_words(pages: List[str]) -> Iterable[Tuple[str, int, str]]:
+    """Yield (word, page_number, section_label) across the whole document."""
+    section = "Front Matter"
+    for page_no, page in enumerate(pages, start=1):
+        for line in page.splitlines():
+            heading = detect_heading(line)
+            if heading:
+                section = heading
+            for word in line.split():
+                yield word, page_no, section
+
+
+def chunk_document(
+    parsed: ParsedDocument,
+    chunk_size: Optional[int] = None,
+    overlap: Optional[int] = None,
+) -> List[ChunkData]:
+    """
+    Sliding-window chunking that never crosses a section boundary.
+
+    Each chunk is prefixed with its section label so both keyword and dense
+    search can match on it (e.g. "Risk Factors").
+    """
+    chunk_size = chunk_size or (settings.chunk_size if settings else 400)
+    overlap = overlap if overlap is not None else (settings.chunk_overlap if settings else 80)
+    if overlap >= chunk_size:
+        raise ValueError("chunk_overlap must be smaller than chunk_size")
+    step = chunk_size - overlap
+
+    # Group words by section run.
+    runs: List[Tuple[str, List[Tuple[str, int]]]] = []
+    for word, page, section in _iter_words(parsed.pages):
+        if not runs or runs[-1][0] != section:
+            runs.append((section, []))
+        runs[-1][1].append((word, page))
+
+    chunks: List[ChunkData] = []
+    for section, words in runs:
+        if len(words) < 5 and chunks:
+            continue  # stray heading-only runs
+        start = 0
+        while start < len(words):
+            window = words[start:start + chunk_size]
+            text = " ".join(w for w, _ in window)
+            chunks.append(ChunkData(
+                chunk_text=f"[{section}] {text}",
+                section_label=section,
+                chunk_index=len(chunks),
+                page_number=window[0][1],
             ))
-            return sections
-        
-        # Process each section
-        for i, match in enumerate(matches):
-            section_label = match.group(1).strip()
-            start_pos = match.start()
-            
-            # Determine end position (start of next section or end of document)
-            if i + 1 < len(matches):
-                end_pos = matches[i + 1].start()
-            else:
-                end_pos = len(content)
-            
-            # Extract section text
-            section_text = content[start_pos:end_pos].strip()
-            
-            # Estimate page number (assuming ~3000 characters per page)
-            page_number = (start_pos // 3000) + 1
-            
-            sections.append(RawSection(
-                section_label=section_label,
-                text=section_text,
-                page_number=page_number
-            ))
-        
-        return sections
-    
-    def chunk(self, sections: List[RawSection]) -> List[ChunkData]:
-        """
-        Chunk sections using sliding window approach.
-        
-        Uses 800-word chunks with 200-word overlap. Preserves section_label
-        and page_number metadata for each chunk.
-        
-        Args:
-            sections: List of RawSection objects from parse()
-        
-        Returns:
-            List of ChunkData objects with chunk_text, section_label, chunk_index, page_number
-        """
-        chunks = []
-        global_chunk_index = 0
-        
-        for section in sections:
-            # Split section text into words
-            words = section.text.split()
-            
-            if not words:
-                continue
-            
-            # Sliding window parameters
-            chunk_size = settings.chunk_size
-            overlap = settings.chunk_overlap
-            step = chunk_size - overlap
-            
-            # Generate chunks with sliding window
-            start = 0
-            while start < len(words):
-                # Extract chunk words
-                end = min(start + chunk_size, len(words))
-                chunk_words = words[start:end]
-                
-                # Join words back into text
-                chunk_text = ' '.join(chunk_words)
-                
-                # Create chunk data
-                chunks.append(ChunkData(
-                    chunk_text=chunk_text,
-                    section_label=section.section_label,
-                    chunk_index=global_chunk_index,
-                    page_number=section.page_number
-                ))
-                
-                global_chunk_index += 1
-                
-                # Move window forward
-                start += step
-                
-                # If we've reached the end, break
-                if end >= len(words):
-                    break
-        
-        return chunks
-    
-    def embed(self, chunks: List[ChunkData]) -> List[List[float]]:
-        """
-        Generate embeddings for chunks using all-MiniLM-L6-v2.
-        
-        Produces 384-dimensional dense vectors for semantic search.
-        
-        Args:
-            chunks: List of ChunkData objects
-        
-        Returns:
-            List of embedding vectors (each is a list of 384 floats)
-        """
-        if not chunks:
-            return []
-        
-        # Extract chunk texts
-        chunk_texts = [chunk.chunk_text for chunk in chunks]
-        
-        # Generate embeddings (returns numpy array)
-        embeddings = self.embedding_model.encode(
-            chunk_texts,
-            show_progress_bar=False,
-            convert_to_numpy=True
-        )
-        
-        # Convert to list of lists for ChromaDB compatibility
-        return embeddings.tolist()
-    
-    async def ingest(
-        self,
-        file_path: str,
-        db: AsyncSession,
-        company: str,
-        filing_type: str,
-        fiscal_year: int,
-        filing_date: str,
-        source_url: str,
-        metadata: Optional[dict] = None
-    ) -> int:
-        """
-        Orchestrate full ingestion pipeline: parse → chunk → embed → persist.
-        
-        Persists chunks to PostgreSQL and embeddings to ChromaDB with metadata.
-        
-        Args:
-            file_path: Path to plain-text SEC filing
-            db: Database session
-            company: Company name
-            filing_type: "10-K" or "10-Q"
-            fiscal_year: Fiscal year
-            filing_date: Filing date (ISO format string)
-            source_url: URL to source document
-            metadata: Optional additional metadata
-        
-        Returns:
-            Number of chunks ingested
-        
-        Raises:
-            FileNotFoundError: If file_path does not exist
-            ValueError: If database operations fail
-        """
-        from datetime import datetime
-        
-        # Step 1: Parse document into sections
-        sections = self.parse(file_path)
-        
-        # Step 2: Chunk sections
-        chunks = self.chunk(sections)
-        
-        if not chunks:
-            raise ValueError(f"No chunks generated from document: {file_path}")
-        
-        # Step 3: Generate embeddings
-        embeddings = self.embed(chunks)
-        
-        # Step 4: Persist to PostgreSQL
-        # Create document record
-        filing_date_obj = datetime.fromisoformat(filing_date) if isinstance(filing_date, str) else filing_date
-        document = await create_document(
-            db=db,
-            company=company,
-            filing_type=filing_type,
-            fiscal_year=fiscal_year,
-            filing_date=filing_date_obj,
-            source_url=source_url,
-            metadata_json=metadata
-        )
-        
-        # Create chunk records and collect IDs for ChromaDB
-        chunk_ids = []
-        for chunk_data in chunks:
-            chunk_record = await create_chunk(
-                db=db,
-                document_id=document.id,
-                chunk_text=chunk_data.chunk_text,
-                chunk_index=chunk_data.chunk_index,
-                section_label=chunk_data.section_label,
-                page_number=chunk_data.page_number
-            )
-            chunk_ids.append(str(chunk_record.id))
-        
-        # Commit to database
-        await db.commit()
-        
-        # Step 5: Persist embeddings to ChromaDB
-        # Prepare metadata for ChromaDB
-        chroma_metadatas = [
-            {
-                "chunk_id": chunk_id,
-                "document_id": str(document.id),
-                "company": company,
-                "filing_type": filing_type,
-                "fiscal_year": str(fiscal_year),
-                "section_label": chunk.section_label,
-                "page_number": str(chunk.page_number),
-                "chunk_index": str(chunk.chunk_index)
-            }
-            for chunk_id, chunk in zip(chunk_ids, chunks)
-        ]
-        
-        # Add to ChromaDB collection
-        self.collection.add(
-            ids=chunk_ids,
-            embeddings=embeddings,
-            metadatas=chroma_metadatas,
-            documents=[chunk.chunk_text for chunk in chunks]
-        )
-        
-        return len(chunks)
+            if start + chunk_size >= len(words):
+                break
+            start += step
+    return chunks

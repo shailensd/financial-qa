@@ -1,4 +1,4 @@
-import { expect, afterEach, vi, beforeEach } from 'vitest';
+import { afterEach } from 'vitest';
 import { cleanup } from '@testing-library/react';
 import '@testing-library/jest-dom';
 
@@ -39,4 +39,4 @@ class LocalStorageMock {
   }
 }
 
-global.localStorage = new LocalStorageMock();
+globalThis.localStorage = new LocalStorageMock();

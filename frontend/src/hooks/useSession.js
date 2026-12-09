@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { getHistory } from '../services/api';
 
@@ -19,25 +19,23 @@ import { getHistory } from '../services/api';
  * @returns {boolean} loading - Loading state for history fetch
  * @returns {Error|null} error - Error object if fetch fails
  */
-const useSession = () => {
-  const [sessionId, setSessionId] = useState(null);
+function getOrCreateSessionId(companyId) {
+  const key = companyId ? `session_id:${companyId}` : 'session_id';
+  let id = localStorage.getItem(key);
+  if (!id) {
+    id = uuidv4();
+    localStorage.setItem(key, id);
+  }
+  return id;
+}
+
+const useSession = (companyId = null) => {
+  // One session per company so conversation memory never mixes companies.
+  const sessionId = useMemo(() => getOrCreateSessionId(companyId), [companyId]);
   const [memorySummary, setMemorySummary] = useState(null);
   const [recentTurns, setRecentTurns] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-
-  // Initialize or retrieve session_id from localStorage
-  useEffect(() => {
-    let storedSessionId = localStorage.getItem('session_id');
-    
-    if (!storedSessionId) {
-      // Generate new UUID if none exists
-      storedSessionId = uuidv4();
-      localStorage.setItem('session_id', storedSessionId);
-    }
-    
-    setSessionId(storedSessionId);
-  }, []);
 
   /**
    * Fetch session history from backend and parse memory data
@@ -83,6 +81,7 @@ const useSession = () => {
   // Auto-refresh on sessionId initialization
   useEffect(() => {
     if (sessionId) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       refresh();
     }
   }, [sessionId, refresh]);
