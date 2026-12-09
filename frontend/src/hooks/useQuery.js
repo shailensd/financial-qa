@@ -30,14 +30,14 @@ const useQuery = () => {
    * @param {Object} payload - Query payload
    * @param {string} payload.session_id - Session UUID
    * @param {string} payload.query_text - User's question
-   * @param {string[]} payload.models - Array of model names (e.g., ["llama", "gemini"])
+   * @param {string[]} payload.models - Array of model names (e.g., ["gpt-oss", "gemini"])
    * @param {string} payload.company - Company name (e.g., "Apple")
    * 
    * Expected response structure:
    * {
    *   results: [
    *     {
-   *       model: "llama",
+   *       model: "gpt-oss",
    *       response_text: "Apple's net income...",
    *       confidence_score: 0.92,
    *       refusal_flag: false,

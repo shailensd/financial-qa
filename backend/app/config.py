@@ -6,10 +6,10 @@ DATABASE_URL is strictly required; everything else has a working default.
 
 LLMs
 ----
-Models are exposed to the app under short aliases (e.g. "llama", "gemini") and
+Models are exposed to the app under short aliases (e.g. "gpt-oss", "gemini") and
 mapped to LiteLLM model strings, so any provider LiteLLM supports can be used:
 
-    LLM_MODELS="llama=groq/llama-3.3-70b-versatile,gemini=gemini/gemini-2.5-flash"
+    LLM_MODELS="gpt-oss=groq/openai/gpt-oss-120b,gemini=gemini/gemini-2.5-flash"
 
 A model is only offered to users when its provider is usable: its API key is set
 (GROQ_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, ...) or, for
@@ -24,8 +24,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 DEFAULT_LLM_MODELS = (
-    "llama=groq/llama-3.3-70b-versatile,"
-    "scout=groq/meta-llama/llama-4-scout-17b-16e-instruct,"
+    "gpt-oss=groq/openai/gpt-oss-120b,"
+    "qwen=groq/qwen/qwen3.8-27b,"
     "gemini=gemini/gemini-2.5-flash,"
     "gpt=openai/gpt-4o-mini,"
     "claude=anthropic/claude-haiku-5-5,"

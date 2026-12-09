@@ -83,3 +83,54 @@ def test_number_extraction_ignores_citation_markers():
     assert extract_numbers("Revenue $1,234.5 [S12] and (56) and 7%") == [1234.5, 56.0, 7.0]
     assert is_supported(1.2345, [1234.5])  # thousands -> millions
     assert not is_supported(1300, [1234.5])
+
+
+# ── Answer normalization (seen with real models: gpt-oss full-width cites, LaTeX maths) ──
+
+from app.agent.pipeline import normalize_answer  # noqa: E402
+
+
+def test_normalize_full_width_citations():
+    out = normalize_answer("Revenue was $142.6 million【S1】 and grew【S1，C1】 per ［N2］.")
+    assert out == "Revenue was $142.6 million[S1] and grew[S1, C1] per [N2]."
+    assert cited_source_ids(out) == ["S1", "C1", "N2"]
+
+
+def test_normalize_latex_to_plain_text():
+    out = normalize_answer("\\[\n\\text{Growth} = \\frac{142.6 - 98.4}{98.4} \\times 100 \\approx 44.9\\%\n\\]")
+    assert out.strip() == "Growth = (142.6 - 98.4) / (98.4) × 100 ≈ 44.9%"
+
+
+def test_normalize_leaves_plain_answers_alone():
+    text = "Revenue grew 44.9% [S1][C1].\n\n- Risk: concentration [S2]"
+    assert normalize_answer(text) == text
+
+
+# ── Shown working: arithmetic over supported numbers is accepted ──
+
+from app.agent.pipeline import derived_numbers  # noqa: E402
+
+
+def test_derived_numbers_accepts_shown_working():
+    src = [142.6, 98.4]
+    draft = "Growth = (142.6 - 98.4) / 98.4 × 100 = 44.9% and ($142.6 million − $98.4 million) = $44.2 million"
+    derived = derived_numbers(draft, src)
+    assert any(abs(x - 44.2) < 1e-9 for x in derived)
+    assert any(abs(x - 44.9187) < 1e-3 for x in derived)
+
+
+def test_derived_numbers_ignores_arithmetic_on_unsupported_operands():
+    assert derived_numbers("(500 - 98.4) = 401.6", [98.4]) == []
+
+
+def test_critic_approves_answer_that_shows_its_working():
+    state = {
+        "query": "What was revenue growth?",
+        "sources": [{"id": "S1", "kind": "chunk", "text": "Revenue was $142.6 million in 2024 and $98.4 million in 2023."}],
+        "draft_response": "Revenue rose from $98.4 million to $142.6 million [S1]. "
+                          "Growth = (142.6 - 98.4) / 98.4 × 100 = 44.2 / 98.4 × 100 ≈ 44.9% [S1].",
+        "repair_count": 0,
+    }
+    result = critic_node(state)
+    assert result["critic_verdict"] == "approved"
+    assert result["confidence_score"] >= 0.5

@@ -83,7 +83,7 @@ Everything is set by environment variables; see [.env.example](.env.example). Th
 |---|---|---|
 | `DATABASE_URL` | none (required) | Postgres with pgvector |
 | `GROQ_API_KEY` / `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | none | Each enables that provider's models |
-| `LLM_MODELS` | llama, scout, gemini, gpt, claude, local | `alias=litellm/model` pairs shown in the UI |
+| `LLM_MODELS` | gpt-oss, qwen (Groq), gemini, gpt, claude, local | `alias=litellm/model` pairs shown in the UI |
 | `DEFAULT_MODEL` | first available | Used when a query names no model, and for news scoring |
 | `ENABLE_OLLAMA` | `false` | Enables `ollama/...` models |
 | `FINNHUB_API_KEY` | none | Better company news for tickers; GDELT is used without it |

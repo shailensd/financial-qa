@@ -29,7 +29,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
 from app.agent.memory import MemorySystem
-from app.agent.tools import TOOLS, ToolContext, execute_tool, get_available_tools
+from app.agent.tools import TOOLS, ToolContext, execute_tool, get_available_tools, safe_eval
 
 
 logger = logging.getLogger(__name__)
@@ -277,12 +277,40 @@ Rules:
 - Copy numbers exactly as they appear in the sources or calculations (you may convert units, e.g. "$1,234 million" -> "$1.234 billion").
 - Prefer the most recent period unless the question asks otherwise; always state the period a number refers to.
 - If the sources do not answer the question, say what is missing instead of guessing.
+- Write plain text with simple markdown (**bold**, "- " bullets). No LaTeX: write calculations
+  inline, e.g. "($142.6M - $98.4M) / $98.4M = 44.9%".
 - Never predict stock prices."""
 
 RESEARCH_INSTRUCTIONS = """Write a balanced research brief with these short sections:
 **Summary** (2-3 sentences), **What the documents show** (business, financials, use of proceeds or capital needs if relevant),
 **Key risks**, **News & sentiment** (if news sources are given), **Bull case**, **Bear case**, **Questions to investigate**.
 Do NOT tell the reader to buy, sell or hold, and do not give a price target."""
+
+
+_CITE_BRACKETS = re.compile(r"[\[【［〔]\s*([SNC]\d+(?:\s*[,，]\s*[SNC]\d+)*)\s*[\]】］〕]")
+_LATEX_SUBS = [
+    (re.compile(r"\\frac\{([^{}]*)\}\{([^{}]*)\}"), r"(\1) / (\2)"),
+    (re.compile(r"\\(?:text|mathrm|textbf)\{([^{}]*)\}"), r"\1"),
+    (re.compile(r"\\times"), "×"),
+    (re.compile(r"\\approx"), "≈"),
+    (re.compile(r"\\%"), "%"),
+    (re.compile(r"\\[\[\]()]|\$\$"), ""),
+    (re.compile(r"\\[,;! ]"), " "),
+]
+
+
+def normalize_answer(draft: str) -> str:
+    """Make model output consistent before the critic checks it.
+
+    Some models cite with full-width brackets (【S1】) or write LaTeX despite instructions;
+    the critic and the UI both expect plain "[S1]" markers and plain-text maths.
+    """
+    draft = _CITE_BRACKETS.sub(lambda m: "[" + re.sub(r"\s*[,，]\s*", ", ", m.group(1)) + "]", draft)
+    if "\\" in draft or "$$" in draft:
+        for pattern, repl in _LATEX_SUBS:
+            draft = pattern.sub(repl, draft)
+        draft = re.sub(r"[ \t]{2,}", " ", draft)
+    return draft
 
 
 def _next_id(sources: List[Dict[str, Any]], prefix: str) -> str:
@@ -392,6 +420,7 @@ async def executor_node(state: AgentState, config: RunnableConfig = None) -> Dic
             ],
             temperature=0.2,
         )
+        draft = normalize_answer(draft)
     except Exception as e:
         logger.error(f"Answer generation failed: {e}", exc_info=True)
         draft = f"Error: the model failed to generate an answer ({type(e).__name__}: {e})"
@@ -464,6 +493,42 @@ def is_supported(n: float, source_numbers: List[float]) -> bool:
     return False
 
 
+# Arithmetic the answer shows: "(142.6 - 98.4)", "44.2 / 98.4 * 100", "$142.6M − $98.4M".
+_ARITH_RE = re.compile(r"[\d$(][\d\s.,$()+\-*/×÷−]*[+\-*/×÷−][\d\s.,$()+\-*/×÷−]*\d\)?")
+
+
+_SCALING_CONSTANTS = {100.0, 1000.0}  # percentages and unit conversions
+
+
+def derived_numbers(draft: str, supported: List[float]) -> List[float]:
+    """Results of arithmetic written in the answer whose operands are all supported numbers.
+
+    Lets an answer show its working (e.g. the intermediate 44.2 in (142.6 - 98.4) / 98.4)
+    without being flagged, while numbers not derivable from the sources still are.
+    """
+    text = re.sub(r"(?<=\d)\s*(?:million|billion|thousand|[MBK])\b", "", draft or "", flags=re.I)
+    text = text.replace("×", "*").replace("÷", "/").replace("−", "-")
+    candidates = set(_ARITH_RE.findall(text))
+    for expr in list(candidates):  # also every parenthesized sub-expression
+        candidates.update(re.findall(r"\(([^()]*[+\-*/][^()]*)\)", expr))
+    out: List[float] = []
+    for expr in candidates:
+        operands = extract_numbers(expr)
+        if len(operands) < 2 or not all(
+            _is_trivial(abs(n)) or abs(n) in _SCALING_CONSTANTS or is_supported(abs(n), supported) for n in operands
+        ):
+            continue
+        if expr.count("(") != expr.count(")"):
+            expr = expr.strip("()")
+        try:
+            value = safe_eval(expr.replace("$", ""))
+        except Exception:
+            continue
+        out.append(value)
+        out.extend(n for n in operands if abs(n) in _SCALING_CONSTANTS)  # the "× 100" itself
+    return out
+
+
 def critic_node(state: AgentState) -> Dict[str, Any]:
     draft = state.get("draft_response", "")
     sources = state.get("sources", [])
@@ -477,6 +542,7 @@ def critic_node(state: AgentState) -> Dict[str, Any]:
 
     source_numbers = extract_numbers(" ".join(s["text"] for s in sources) + " " + state.get("query", ""))
     source_numbers += [s["value"] for s in sources if s.get("kind") == "calc" and "value" in s]
+    source_numbers += derived_numbers(draft, source_numbers)
     unsupported = sorted({
         n for n in extract_numbers(draft) if not _is_trivial(n) and not is_supported(n, source_numbers)
     })
