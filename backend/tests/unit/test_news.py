@@ -94,3 +94,55 @@ async def test_fetch_gdelt_parses_and_handles_text_errors():
 
     async with _client(lambda r: httpx.Response(200, text="Your search was too short")) as client:
         assert await news.fetch_gdelt(client, "A", 30, 10) == []
+
+
+GNEWS_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>x</title>
+<item><title>Acme Robotics prices IPO above range - Reuters</title><link>https://news.google.com/rss/articles/abc</link>
+<pubDate>Wed, 09 Dec 2026 15:03:39 GMT</pubDate><source url="https://reuters.com">Reuters</source></item>
+<item><title></title><link>https://news.google.com/rss/articles/empty</link></item>
+</channel></rss>"""
+
+
+@pytest.mark.asyncio
+async def test_fetch_google_news_parses_rss():
+    def handler(request):
+        assert request.url.params["q"] == '"Acme Robotics" when:30d'
+        return httpx.Response(200, content=GNEWS_RSS, headers={"content-type": "application/xml"})
+    async with _client(handler) as client:
+        items = await news.fetch_google_news(client, "Acme Robotics", 30, 10)
+    assert len(items) == 1
+    a = items[0]
+    assert a.title == "Acme Robotics prices IPO above range"   # " - Reuters" suffix removed
+    assert a.source == "Reuters" and a.provider == "google_news"
+    assert a.published_at.year == 2026 and a.published_at.tzinfo is not None
+
+
+class _Co:
+    def __init__(self, name, ticker=None):
+        self.name, self.ticker = name, ticker
+
+
+@pytest.mark.asyncio
+async def test_collect_falls_back_when_google_news_fails(monkeypatch):
+    async def broken(*a, **k):
+        raise httpx.ConnectError("down")
+
+    async def gdelt(*a, **k):
+        return [news.RawArticle(url="https://g/1", title="Acme expands", provider="gdelt")]
+
+    monkeypatch.setattr(news, "fetch_google_news", broken)
+    monkeypatch.setattr(news, "fetch_gdelt", gdelt)
+    items = await news.collect_articles(_Co("Acme"), 30, 10)
+    assert [a.provider for a in items] == ["gdelt"]
+
+
+@pytest.mark.asyncio
+async def test_collect_reports_rate_limit_clearly(monkeypatch):
+    async def limited(*a, **k):
+        raise RuntimeError("Client error '429 Too Many Requests'")
+
+    monkeypatch.setattr(news, "fetch_google_news", limited)
+    monkeypatch.setattr(news, "fetch_gdelt", limited)
+    with pytest.raises(RuntimeError, match="rate limited"):
+        await news.collect_articles(_Co("Acme"), 30, 10)

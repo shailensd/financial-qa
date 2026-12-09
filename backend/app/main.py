@@ -272,7 +272,7 @@ async def health_check(db: AsyncSession = Depends(get_db)):
         "db": db_status,
         "pgvector": vector_status,
         "models_available": models,
-        "news": "finnhub+gdelt" if settings.finnhub_api_key else "gdelt",
+        "news": ("finnhub+" if settings.finnhub_api_key else "") + "google_news+gdelt",
         "embedding_model": settings.embedding_model,
     }
 

@@ -16,6 +16,8 @@ the feature still works offline.
 
 import json
 import logging
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 import math
 import re
 from dataclasses import dataclass, field
@@ -33,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 FINNHUB_URL = "https://finnhub.io/api/v1/company-news"
 GDELT_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
+GOOGLE_NEWS_URL = "https://news.google.com/rss/search"
 HTTP_TIMEOUT = 15.0
 RECENCY_HALF_LIFE_DAYS = 7.0
 
@@ -109,6 +112,32 @@ async def fetch_gdelt(client: httpx.AsyncClient, company_name: str, days: int, l
     return out
 
 
+async def fetch_google_news(client: httpx.AsyncClient, company_name: str, days: int, limit: int) -> List[RawArticle]:
+    """Google News RSS search: no key needed, and much less rate-limited than GDELT."""
+    name = re.sub(r"[\"()]", "", company_name).strip()
+    resp = await client.get(GOOGLE_NEWS_URL, params={
+        "q": f'"{name}" when:{min(max(days, 1), 90)}d', "hl": "en-US", "gl": "US", "ceid": "US:en",
+    }, follow_redirects=True)
+    resp.raise_for_status()
+    root = ET.fromstring(resp.content)
+    out = []
+    for item in root.findall("./channel/item")[: max(limit, 1)]:
+        url, title = (item.findtext("link") or "").strip(), (item.findtext("title") or "").strip()
+        if not url or not title:
+            continue
+        source = (item.findtext("source") or "").strip() or None
+        if source and title.endswith(f" - {source}"):
+            title = title[: -len(source) - 3].rstrip()
+        published = None
+        if item.findtext("pubDate"):
+            try:
+                published = parsedate_to_datetime(item.findtext("pubDate")).astimezone(timezone.utc)
+            except (TypeError, ValueError):
+                pass
+        out.append(RawArticle(url=url, title=title, provider="google_news", source=source, published_at=published))
+    return out
+
+
 async def collect_articles(company: Company, days: int, limit: int) -> List[RawArticle]:
     articles: List[RawArticle] = []
     errors: List[str] = []
@@ -119,14 +148,18 @@ async def collect_articles(company: Company, days: int, limit: int) -> List[RawA
             except Exception as e:
                 errors.append(f"finnhub: {e}")
                 logger.warning(f"Finnhub fetch failed for {company.ticker}: {e}")
-        if not articles:
+        # Keyless fallbacks, most reliable first. GDELT allows one request per 5 seconds.
+        for provider, fetch in (("google_news", fetch_google_news), ("gdelt", fetch_gdelt)):
+            if articles:
+                break
             try:
-                articles = await fetch_gdelt(client, company.name, days, limit)
+                articles = await fetch(client, company.name, days, limit)
             except Exception as e:
-                errors.append(f"gdelt: {e}")
-                logger.warning(f"GDELT fetch failed for {company.name}: {e}")
+                reason = "rate limited, try again in a minute" if "429" in str(e) else str(e)[:200]
+                errors.append(f"{provider}: {reason}")
+                logger.warning(f"{provider} fetch failed for {company.name}: {e}")
     if not articles and errors:
-        raise RuntimeError("Could not fetch news: " + "; ".join(errors))
+        raise RuntimeError("Could not fetch news (" + "; ".join(errors) + ")")
 
     # de-duplicate by URL and near-identical headline, newest first
     seen_urls, seen_titles, unique = set(), set(), []

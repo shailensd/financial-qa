@@ -4,7 +4,7 @@ Research a company from **its own documents** and **the news**. Upload an IPO pr
 
 - **Bring your own documents.** Upload PDF, HTML or text files of up to 100 MB each, such as 300-page S-1s. They are parsed, split by filing section (Risk Factors, Use of Proceeds, MD&A…), embedded and indexed in the background, with live progress in the UI.
 - **Grounded answers.** A Planner → Executor → Critic agent looks up passages, compares companies and does arithmetic. The critic then checks every number against the sources before an answer goes out. Citations are clickable `[S1]` chips that open the passage, with its page and section.
-- **News sentiment.** Finnhub company news (when the company has a ticker and a key is set) or GDELT (no key needed). Each headline is scored by the configured LLM, with a keyword fallback. The aggregate is recency-weighted and shown alongside daily sentiment, key themes and the articles themselves.
+- **News sentiment.** Finnhub company news (when the company has a ticker and a key is set), otherwise Google News or GDELT (no key needed). Each headline is scored by the configured LLM, with a keyword fallback. The aggregate is recency-weighted and shown alongside daily sentiment, key themes and the articles themselves.
 - **Research, not advice.** "Should I invest in X?" gets a balanced bull/bear brief that draws on the filings and the news, plus a disclaimer. Personal allocation requests ("put my savings in…") and price predictions are declined.
 - **API models, optional local model.** Groq, Gemini, OpenAI and Anthropic via LiteLLM: a model appears in the UI only when its key is set. Ollama is an opt-in for local or offline use. You can ask several models at once and compare the answers side by side.
 
@@ -19,15 +19,15 @@ Research a company from **its own documents** and **the news**. Upload an IPO pr
 | Agent | LangGraph: RefusalGuard → Planner → Executor → Critic (repair loop) → memory |
 | LLMs | LiteLLM alias registry: Groq, Gemini, OpenAI, Anthropic, Ollama |
 | Embeddings | `all-MiniLM-L6-v2` locally by default, or any LiteLLM embedding model |
-| News | Finnhub, with GDELT as fallback |
+| News | Finnhub (with a key), then Google News RSS and GDELT (no key) |
 
 ## Quick start (Docker)
 
 ```bash
-cp .env.example .env
+cp .env.example backend/.env
 ```
 
-Edit `.env` and set at least one of `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. `FINNHUB_API_KEY` is optional. Then start everything:
+Edit `backend/.env` and set at least one of `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. `FINNHUB_API_KEY` is optional: without it, news comes from Google News and GDELT. Compose reads this same file and swaps in its own `DATABASE_URL`. Then start everything:
 
 ```bash
 docker compose up --build
@@ -71,7 +71,7 @@ npm run dev                    # http://localhost:5173 (set VITE_API_URL if the 
 ollama pull llama3.1:8b
 ```
 
-Then set `ENABLE_OLLAMA=true` in `.env`. The `local` alias in `LLM_MODELS` points at `ollama/llama3.1:8b`; change it to use another model. In Docker, also set `OLLAMA_BASE_URL=http://host.docker.internal:11434`.
+Then set `ENABLE_OLLAMA=true` in `backend/.env`. The `local` alias in `LLM_MODELS` points at `ollama/llama3.1:8b`; change it to use another model. In Docker, also set `OLLAMA_BASE_URL=http://host.docker.internal:11434`.
 
 For a hosted deployment, use API models. Most hosts can't run a useful local model.
 
@@ -86,7 +86,7 @@ Everything is set by environment variables; see [.env.example](.env.example). Th
 | `LLM_MODELS` | gpt-oss, qwen (Groq), gemini, gpt, claude, local | `alias=litellm/model` pairs shown in the UI |
 | `DEFAULT_MODEL` | first available | Used when a query names no model, and for news scoring |
 | `ENABLE_OLLAMA` | `false` | Enables `ollama/...` models |
-| `FINNHUB_API_KEY` | none | Better company news for tickers; GDELT is used without it |
+| `FINNHUB_API_KEY` | none | Better company news for tickers; Google News / GDELT are used without it |
 | `EMBEDDING_MODEL` / `EMBEDDING_DIM` | `local/all-MiniLM-L6-v2` / 384 | The dimension is fixed by the migration |
 | `MAX_UPLOAD_MB` | 100 | Upload size limit |
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated |
