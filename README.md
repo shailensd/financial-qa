@@ -1,239 +1,169 @@
 # FinDoc Intelligence
 
-A Retrieval-Augmented Generation (RAG) system for answering natural language questions grounded in real SEC financial filings. Powered by a Planner-Executor-Critic agent pipeline with a RefusalGuard safety layer.
+Research a company from **its own documents** and **the news**. Upload an IPO prospectus (S-1/F-1), annual reports, 10-Ks or anything else you have, then ask questions. Every answer cites the exact passages it relies on, and a sentiment panel tracks recent news coverage.
+
+- **Bring your own documents.** Upload PDF, HTML or text files of up to 100 MB each, such as 300-page S-1s. They are parsed, split by filing section (Risk Factors, Use of Proceeds, MD&A…), embedded and indexed in the background, with live progress in the UI.
+- **Grounded answers.** A Planner → Executor → Critic agent looks up passages, compares companies and does arithmetic. The critic then checks every number against the sources before an answer goes out. Citations are clickable `[S1]` chips that open the passage, with its page and section.
+- **News sentiment.** Finnhub company news (when the company has a ticker and a key is set) or GDELT (no key needed). Each headline is scored by the configured LLM, with a keyword fallback. The aggregate is recency-weighted and shown alongside daily sentiment, key themes and the articles themselves.
+- **Research, not advice.** "Should I invest in X?" gets a balanced bull/bear brief that draws on the filings and the news, plus a disclaimer. Personal allocation requests ("put my savings in…") and price predictions are declined.
+- **API models, optional local model.** Groq, Gemini, OpenAI and Anthropic via LiteLLM: a model appears in the UI only when its key is set. Ollama is an opt-in for local or offline use. You can ask several models at once and compare the answers side by side.
 
 ## Stack
 
 | Layer | Technology |
 |---|---|
-| **Frontend** | React 18 + Vite, Tailwind CSS (dark mode) |
-| **Backend** | FastAPI + SQLAlchemy async + PostgreSQL (production) / SQLite (Colab + testing) |
-| **LLMs** | Gemini 2.5 Flash (Google AI) · Llama 3.3 70B (Groq) · Llama 4 Scout 17B (Groq) |
-| **Retrieval** | ChromaDB (dense) + BM25Okapi (sparse), fused via Reciprocal Rank Fusion |
-| **Agent** | LangGraph — Planner → Executor → Critic with repair loop |
-| **Embeddings** | `sentence-transformers/all-MiniLM-L6-v2` |
-| **Evaluation** | Google Colab + Ollama (offline) + sentence-transformers similarity scoring |
+| Frontend | React 19 + Vite, served by Nginx in Docker |
+| API | FastAPI, SQLAlchemy (async), Alembic |
+| Storage | PostgreSQL 16 + **pgvector** (HNSW cosine index) + Postgres full-text search (GIN) |
+| Retrieval | Hybrid: dense (pgvector) + keyword (tsvector), fused with Reciprocal Rank Fusion, scoped per company |
+| Agent | LangGraph: RefusalGuard → Planner → Executor → Critic (repair loop) → memory |
+| LLMs | LiteLLM alias registry: Groq, Gemini, OpenAI, Anthropic, Ollama |
+| Embeddings | `all-MiniLM-L6-v2` locally by default, or any LiteLLM embedding model |
+| News | Finnhub, with GDELT as fallback |
 
-## Prerequisites
+## Quick start (Docker)
 
-- Python 3.11+
-- Node.js 18+
-- PostgreSQL running locally
-- Groq API key — [console.groq.com](https://console.groq.com)
-- Google AI Studio API key — [aistudio.google.com](https://aistudio.google.com)
+```bash
+cp .env.example .env
+```
 
-## Setup
+Edit `.env` and set at least one of `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. `FINNHUB_API_KEY` is optional. Then start everything:
 
-### 1. Backend
+```bash
+docker compose up --build
+```
+
+- UI: http://localhost:8080
+- API docs: http://localhost:8000/docs
+
+Postgres is exposed on host port **5433**. Migrations run automatically when the backend starts.
+
+## Local development
+
+You need Python 3.11+, Node 20+, and Postgres with pgvector. The simplest way to get Postgres is the compose service:
+
+```bash
+docker compose up -d db
+```
+
+Backend:
 
 ```bash
 cd backend
-python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-```
-
-Copy and fill in the environment file:
-```bash
-cp .env.example backend/.env
-# Edit backend/.env — set DATABASE_URL, GEMINI_API_KEY, and GROQ_API_KEY
-```
-
-Run database migrations:
-```bash
-cd backend
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+cp ../.env.example .env        # DATABASE_URL already points at the compose db on :5433; add an LLM key
 alembic upgrade head
+uvicorn app.main:app --reload --port 8000
 ```
 
-Start the server:
-```bash
-./start_server.sh
-# or: uvicorn app.main:app --reload --port 8000
-```
-
-### 2. Frontend
+Frontend:
 
 ```bash
 cd frontend
 npm install
-npm run dev   # http://localhost:5173
+npm run dev                    # http://localhost:5173 (set VITE_API_URL if the API isn't on :8000)
 ```
 
-### 3. Ingest SEC Filings
-
-The system supports both **10-K (annual)** and **10-Q (quarterly)** filings from SEC EDGAR.
+### Local LLM (optional)
 
 ```bash
-cd backend
-
-# Step 1 — Download filings from SEC EDGAR
-python scripts/download_filings.py
-
-# Step 2 — Chunk, embed, and index into PostgreSQL + ChromaDB
-python scripts/ingest_filings.py
-
-# Step 3 — Verify ingestion
-python scripts/verify_ingestion.py
+ollama pull llama3.1:8b
 ```
 
-**Filings used in evaluation:**
+Then set `ENABLE_OLLAMA=true` in `.env`. The `local` alias in `LLM_MODELS` points at `ollama/llama3.1:8b`; change it to use another model. In Docker, also set `OLLAMA_BASE_URL=http://host.docker.internal:11434`.
 
-| Company | Ticker | Filing Type | Period |
-|---|---|---|---|
-| Apple | AAPL | 10-K | FY2024 |
-| Microsoft | MSFT | 10-K | FY2024 |
-| Alphabet (Google) | GOOGL | 10-K | FY2023 |
-| Amazon | AMZN | 10-K | FY2023 |
-| Tesla | TSLA | 10-K | FY2023 |
+For a hosted deployment, use API models. Most hosts can't run a useful local model.
 
-**Supported filing types:**
+## Configuration
 
-| Filing | Description |
-|---|---|
-| `10-K` | Annual report — full year financials, risk factors, MD&A |
-| `10-Q` | Quarterly report — interim financials, updated risk disclosures |
+Everything is set by environment variables; see [.env.example](.env.example). The main ones:
 
-Any SEC EDGAR `.htm` filing URL can be ingested by passing it to the document processor with the appropriate `filing_type`, `company`, `fiscal_year`, and `filing_date` metadata.
+| Variable | Default | Notes |
+|---|---|---|
+| `DATABASE_URL` | none (required) | Postgres with pgvector |
+| `GROQ_API_KEY` / `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | none | Each enables that provider's models |
+| `LLM_MODELS` | llama, scout, gemini, gpt, claude, local | `alias=litellm/model` pairs shown in the UI |
+| `DEFAULT_MODEL` | first available | Used when a query names no model, and for news scoring |
+| `ENABLE_OLLAMA` | `false` | Enables `ollama/...` models |
+| `FINNHUB_API_KEY` | none | Better company news for tickers; GDELT is used without it |
+| `EMBEDDING_MODEL` / `EMBEDDING_DIM` | `local/all-MiniLM-L6-v2` / 384 | The dimension is fixed by the migration |
+| `MAX_UPLOAD_MB` | 100 | Upload size limit |
+| `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated |
 
-## Environment Variables
+## How it works
 
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `DATABASE_URL` | ✅ | — | PostgreSQL connection string (`postgresql://user:pass@host:5432/db`) |
-| `GEMINI_API_KEY` | ✅ | — | Google AI Studio API key |
-| `GROQ_API_KEY` | ✅ | — | Groq API key |
-| `CHROMA_PERSIST_DIR` | | `./chroma_db` | ChromaDB storage path |
-| `CHUNK_SIZE` | | `800` | Token size per document chunk |
-| `CHUNK_OVERLAP` | | `200` | Token overlap between chunks |
-| `RETRIEVAL_TOP_K` | | `10` | Chunks returned per retrieval call |
-| `MAX_REPAIR_ITERATIONS` | | `2` | Max Planner-Critic repair loops |
+```
+upload ─► parse (PDF/HTML/text) ─► section-aware chunks ─► embed ─► Postgres (pgvector + tsvector)
+
+question ─► RefusalGuard ─► Planner ─► Executor ─► Critic ─┬─► answer + citations
+              │ (advice /    (tools:     (retrieve,   (numbers  │
+              │  prediction   LOOKUP,     calculate,   & cites  └─► repair (max 2)
+              │  → decline;   COMPARE,    draft)       checked)
+              │  research →   CALCULATE,
+              │  bull/bear)   NEWS_SENTIMENT)
+```
+
+- **Ingestion** runs as a background task. Document status moves through `queued` → `processing` (with progress) → `ready` or `failed`. A duplicate upload of the same file for the same company is rejected. Uploaded file bytes are not kept: only the extracted text chunks are stored.
+- **Retrieval** only searches the selected company's `ready` documents. Dense and keyword results are merged with Reciprocal Rank Fusion.
+- **CALCULATE** asks the model for an arithmetic expression over figures in the retrieved passages and evaluates it with a safe AST evaluator. Nothing from a document is ever passed to `eval`.
+- **The Critic** checks that every number in the answer appears in a source (allowing for units and rounding) and that every citation exists. It sends the answer back for repair at most twice.
+- **Memory**: each company has its own conversation session. Every few turns the earlier conversation is summarized so follow-up questions keep their context.
 
 ## API
 
-| Method | Route | Description |
+| Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/query` | Submit a question to one or more models |
-| `GET` | `/history?session_id=<id>` | Fetch session turn history |
-| `GET` | `/logs?session_id=<id>` | Fetch structured execution logs |
-| `GET` | `/health` | Check DB / ChromaDB / BM25 status |
-| `POST` | `/evaluate` | Run evaluation over the test set |
+| `GET` | `/health` | DB, pgvector, available models, news source |
+| `GET` | `/models` | Configured model aliases and availability |
+| `GET` / `POST` | `/companies` | List or create companies |
+| `GET` / `DELETE` | `/companies/{id}` | Fetch or delete a company (and all its data) |
+| `GET` / `POST` | `/companies/{id}/documents` | List documents, or upload one (multipart: `file`, `doc_type`, `title`) |
+| `GET` / `DELETE` | `/documents/{id}` | Status and progress, or delete |
+| `GET` | `/companies/{id}/sentiment` | Stored news, scores and aggregate |
+| `POST` | `/companies/{id}/news/refresh` | Fetch and score new articles |
+| `POST` | `/query` | `{session_id, company_id, query_text, models?}` |
+| `GET` | `/history`, `/logs` | Session history and pipeline logs |
 
-### Example Query Request
+## Tests
 
-```json
-{
-  "session_id": "550e8400-e29b-41d4-a716-446655440000",
-  "query_text": "What was Apple's total revenue in FY2024?",
-  "models": ["gemini"],
-  "company": "AAPL"
-}
-```
-
-`models` accepts any combination of `"llama"`, `"gemma"`, and `"gemini"`. Models run **sequentially** to avoid rate limits.
-
-## Agent Pipeline
-
-```
-User Query
-  └─► RefusalGuard         blocks investment advice / future price predictions
-        └─► MemoryRetrieve  fetches session context for the Planner
-              └─► Planner   LLM decomposes query into JSON tool-call plan
-                    └─► Executor   runs LOOKUP / CALCULATE / COMPARE tools
-                          └─► Critic   validates numbers + citation completeness
-                                └─► approved → MemoryWrite → DB commit → Response
-```
-
-**RefusalGuard** intercepts two categories of out-of-scope queries before any LLM call:
-- **Investment advice**: `buy`, `sell`, `invest`, `recommend`, `portfolio`, `stock pick`
-- **Future predictions**: `will`, `predict`, `forecast`, `next quarter`, `price target`
-
-## Project Structure
-
-```
-financial-qa/
-├── backend/
-│   ├── app/
-│   │   ├── main.py                    # FastAPI routes
-│   │   ├── config.py                  # Pydantic settings
-│   │   ├── models.py                  # SQLAlchemy ORM models
-│   │   ├── crud.py                    # Async DB operations
-│   │   ├── database.py                # Engine + session factory (PostgreSQL / SQLite)
-│   │   ├── logging.py                 # StructuredLogger
-│   │   ├── agent/
-│   │   │   ├── pipeline.py            # LangGraph graph + all nodes
-│   │   │   ├── tools.py               # LOOKUP / CALCULATE / COMPARE tools
-│   │   │   └── memory.py              # Conversational memory system
-│   │   └── ml/
-│   │       ├── llm_router.py          # LiteLLM wrapper with retry logic
-│   │       ├── hybrid_retrieval.py    # Dense + sparse + RRF fusion
-│   │       └── document_processor.py  # HTML parsing → chunking → embedding
-│   ├── scripts/
-│   │   ├── download_filings.py        # SEC EDGAR filing downloader
-│   │   ├── ingest_filings.py          # Chunk + embed + index filings
-│   │   └── verify_ingestion.py        # Sanity check after ingestion
-│   ├── eval/
-│   │   ├── evaluation_set_seed.json   # 50-case evaluation test set
-│   │   ├── few_shot_examples.json     # Planner few-shot examples
-│   │   ├── dedup_check.py             # Few-shot deduplication checker
-│   │   └── runner.py                  # Evaluation runner
-│   ├── tests/
-│   │   ├── unit/                      # pytest unit tests (mocked LLMs)
-│   │   └── integration/               # pytest integration tests (live DB)
-│   ├── alembic/                       # DB migrations
-│   ├── run_evaluation.py              # Standalone evaluation script (non-Colab)
-│   ├── start_server.sh                # Server startup script
-│   └── setup_ollama.sh                # Local Ollama setup script
-├── frontend/
-│   └── src/
-│       ├── App.jsx
-│       ├── components/
-│       │   ├── QueryInput.jsx         # Company selector, model pills, submit
-│       │   ├── CitationList.jsx       # Expandable citation accordion
-│       │   ├── AgentTrace.jsx         # Agent plan + tool result timeline
-│       │   └── SessionContext.jsx     # Session history sidebar
-│       └── services/
-│           └── api.js                 # Axios API client
-└── financial_qa_colab.ipynb           # Offline evaluation harness (Google Colab)
-```
-
-## Running Tests
+Backend tests are hermetic: they use SQLite, a fake embedder and fake LLMs, and need no keys or network.
 
 ```bash
-# Backend — unit tests (no DB or API keys required)
-cd backend
-pytest tests/unit/ -v
-
-# Backend — integration tests (requires running PostgreSQL)
-pytest tests/integration/ -v
-
-# Frontend — unit + component tests (Vitest)
-cd frontend
-npm test
+cd backend && pytest
 ```
 
-## Evaluation
+Frontend (Vitest):
 
-Formal evaluation is conducted using `financial_qa_colab.ipynb` on Google Colab with a GPU runtime. A standalone script `backend/run_evaluation.py` is also available for non-Colab environments.
+```bash
+cd frontend && npm test
+```
 
-The evaluation pipeline is **fully offline** — it uses locally-hosted Ollama models and `sentence-transformers` for semantic similarity scoring instead of cloud-dependent RAGAS metrics.
+## Project structure
 
-### Test Set
-- **50 test cases** across 5 companies (AAPL, MSFT, GOOGL, AMZN, TSLA)
-- **5 categories**: `factual_lookup`, `multi_hop_reasoning`, `calculation`, `refusal_investment_advice`, `refusal_future_prediction`
+```
+backend/
+  app/
+    main.py                 FastAPI app and endpoints
+    config.py               settings, model registry
+    models.py, crud.py      SQLAlchemy models and data access
+    ml/                     document_processor, embeddings, hybrid_retrieval, llm_router
+    services/               ingestion (background), news (fetch, score, aggregate)
+    agent/                  pipeline (guard/planner/executor/critic), tools, memory, prompts
+  alembic/                  migrations (pgvector + full-text indexes)
+  tests/                    unit + integration
+frontend/
+  src/
+    App.jsx                 company workspace: Ask / Documents / News tabs
+    components/             CompanySidebar, DocumentsPanel, SentimentPanel, QueryInput, AnswerText, CitationList, AgentTrace, SessionContext
+    hooks/                  useCompanies, useDocuments, useSentiment, useModels, useQuery, useSession
+    services/api.js         API client
+docker-compose.yml          pgvector Postgres + backend + frontend
+```
 
-### Results
+## Limitations
 
-| Model | Faithfulness | Answer Relevancy | Refusal Accuracy | Cases |
-|---|---|---|---|---|
-| `llama3.2:3b` | 48.3% | 39.7% | **100.0%** | 50 |
-| `llama3.1:8b` | 57.2% | 48.9% | **100.0%** | 50 |
-| `gemma2:9b` | 64.1% | 55.3% | **100.0%** | 50 |
-
-All three models achieved **100% Refusal Accuracy** — correctly blocking all investment advice and future prediction queries, while correctly answering all valid financial questions.
-
-### Running the Colab Evaluation
-
-1. Open `financial_qa_colab.ipynb` in Google Colab with a **T4 or A100 GPU** runtime
-2. Run cells 1–8 in order (install → Ollama → env → DB → models → patch → ingest → keep-alive)
-3. Run cell 9 to execute the full 50-case evaluation
-4. Results auto-download as `eval_results_<timestamp>.json`
+- Single user for now. Companies carry an `owner_id` so authentication can be added without a schema rewrite.
+- Ingestion runs inside the API process. Run one worker, or move ingestion to a job queue before scaling out.
+- Scanned (image-only) PDFs have no text layer, and OCR isn't included.
+- Sentiment is an automated reading of headlines, not investment advice.

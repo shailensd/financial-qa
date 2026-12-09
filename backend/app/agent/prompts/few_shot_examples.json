@@ -1,0 +1,74 @@
+[
+  {
+    "query": "What was the company's net loss last fiscal year?",
+    "plan": [{"tool": "LOOKUP", "inputs": {"query": "net loss fiscal year consolidated statements of operations"}}]
+  },
+  {
+    "query": "How much is the company raising in the IPO and what will it use the money for?",
+    "plan": [
+      {"tool": "LOOKUP", "inputs": {"query": "the offering shares offered initial public offering price range net proceeds"}},
+      {"tool": "LOOKUP", "inputs": {"query": "use of proceeds"}}
+    ]
+  },
+  {
+    "query": "What is the revenue growth from 2023 to 2024?",
+    "plan": [
+      {"tool": "LOOKUP", "inputs": {"query": "total revenue 2024 2023 consolidated statements of operations"}},
+      {"tool": "CALCULATE", "inputs": {"expression": "percent change in total revenue from 2023 to 2024"}}
+    ]
+  },
+  {
+    "query": "What are the biggest risks in this filing?",
+    "plan": [
+      {"tool": "LOOKUP", "inputs": {"query": "risk factors summary principal risks"}},
+      {"tool": "LOOKUP", "inputs": {"query": "risks related to our business and industry"}}
+    ]
+  },
+  {
+    "query": "How much dilution will new investors experience?",
+    "plan": [
+      {"tool": "LOOKUP", "inputs": {"query": "dilution net tangible book value per share new investors"}}
+    ]
+  },
+  {
+    "query": "Who controls the company after the IPO? Is there a dual-class structure?",
+    "plan": [
+      {"tool": "LOOKUP", "inputs": {"query": "principal stockholders voting power after the offering"}},
+      {"tool": "LOOKUP", "inputs": {"query": "class A class B common stock voting rights controlled company"}}
+    ]
+  },
+  {
+    "query": "Compare gross margin in 2023 versus 2024.",
+    "plan": [
+      {"tool": "COMPARE", "inputs": {"topic": "gross margin gross profit revenue", "a": "2023", "b": "2024"}},
+      {"tool": "CALCULATE", "inputs": {"expression": "gross margin percentage for each year"}}
+    ]
+  },
+  {
+    "query": "What is the company's cash runway given its burn rate?",
+    "plan": [
+      {"tool": "LOOKUP", "inputs": {"query": "cash and cash equivalents liquidity capital resources"}},
+      {"tool": "LOOKUP", "inputs": {"query": "net cash used in operating activities"}},
+      {"tool": "CALCULATE", "inputs": {"expression": "cash divided by annual operating cash burn, in years"}}
+    ]
+  },
+  {
+    "query": "What has the news been saying about the company lately?",
+    "plan": [{"tool": "NEWS_SENTIMENT", "inputs": {}}]
+  },
+  {
+    "query": "Should I buy this stock?",
+    "plan": [
+      {"tool": "LOOKUP", "inputs": {"query": "business overview competitive strengths growth strategy"}},
+      {"tool": "LOOKUP", "inputs": {"query": "revenue net income loss results of operations"}},
+      {"tool": "LOOKUP", "inputs": {"query": "risk factors summary"}},
+      {"tool": "NEWS_SENTIMENT", "inputs": {}}
+    ]
+  },
+  {
+    "query": "How does this company's revenue compare to its competitor's?",
+    "plan": [
+      {"tool": "COMPARE", "inputs": {"topic": "total revenue latest fiscal year", "a": "<this company>", "b": "<competitor name as added in the app>"}}
+    ]
+  }
+]

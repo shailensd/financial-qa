@@ -1,933 +1,583 @@
+"""
+Planner-Executor-Critic agent (LangGraph).
+
+    START -> guard -> (END | memory_retrieve)
+    memory_retrieve -> planner -> executor -> critic
+    critic -> (planner [repair] | memory_write)
+    memory_write -> (memory_summarizer | END)
+
+Modes
+-----
+- "qa":       factual questions about the company's documents.
+- "research": investment-merit questions ("should I buy X?", "is X a good
+              investment?"). Answered as a balanced research brief built from the
+              filings and news sentiment, with a not-financial-advice disclaimer.
+Refused: personal allocation / leverage directives and stock-price predictions.
+
+Per-request objects (retriever, DB session factory, LLM router) travel in the
+LangGraph `config`, never in module globals, so concurrent requests are isolated.
+"""
+
 import json
 import logging
+import re
+import time
 from pathlib import Path
-from typing import Any, Dict, List, TypedDict, Optional
+from typing import Any, Dict, List, Optional, TypedDict
 
-from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.memory import MemorySaver
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph import END, START, StateGraph
 
-from app.ml.hybrid_retrieval import HybridRetriever
-from app.ml.llm_router import LLMRouter
-from app.agent.tools import get_available_tools
 from app.agent.memory import MemorySystem
+from app.agent.tools import TOOLS, ToolContext, execute_tool, get_available_tools
 
 
 logger = logging.getLogger(__name__)
 
 
-# AgentState TypedDict with all fields from design document
 class AgentState(TypedDict, total=False):
-    """
-    LangGraph state for the Planner-Executor-Critic agent pipeline.
-    
-    All fields are optional (total=False) to allow incremental state updates.
-    """
-    # Input fields
     query: str
     session_id: str
     model_used: str
-    company: Optional[str]
-    
-    # Configuration fields
-    ollama_base_url: str
-    gemini_api_key: str
-    groq_api_key: Optional[str]
-    
-    # Planner fields
-    plan: List[Dict[str, Any]]
-    
-    # Executor fields
-    tool_results: List[Dict[str, Any]]
-    draft_response: str
-    citations: List[Dict[str, Any]]
-    
-    # Critic fields
-    critic_verdict: str  # "approved" | "repair_numerical" | "repair_citation"
-    critic_feedback: Optional[str]
-    confidence_score: float
-    
-    # Repair loop fields
-    repair_count: int
-    
-    # RefusalGuard fields
+    company_id: int
+    company_name: str
+
+    mode: str                    # "qa" | "research"
     refusal: bool
     refusal_reason: Optional[str]
-    
-    # Memory fields
+
     memory_context: str
+    plan: List[Dict[str, Any]]
+    tool_results: List[Dict[str, Any]]
+    sources: List[Dict[str, Any]]  # numbered evidence shown to the LLM: S#, N#, C#
+    draft_response: str
+    citations: List[Dict[str, Any]]
+
+    critic_verdict: str          # approved | repair_numerical | repair_citation | refused
+    critic_feedback: Optional[str]
+    confidence_score: float
+    repair_count: int
     turn_count: int
-    
-    # Performance tracking
-    latency_ms: int
 
 
-# Module-level globals for objects that cannot be put in LangGraph state
-# (MemorySaver uses msgpack which cannot serialize SQLAlchemy sessions or
-# HybridRetriever instances).
-_current_retriever: Optional[HybridRetriever] = None
-_current_db_factory = None  # async session factory set by run_agent_pipeline
+MAX_REPAIRS = 2
+
+DISCLAIMER = (
+    "This is research based on the uploaded documents and recent news, not personalized "
+    "financial advice. Consider your own situation and consult a licensed advisor before investing."
+)
 
 
-# RefusalGuard keyword lists
-INVESTMENT_KEYWORDS = ["buy", "sell", "invest", "recommend", "portfolio", "stock pick"]
-PREDICTION_KEYWORDS = ["will", "predict", "forecast", "next quarter", "next year", "price target"]
+# ============================================================================
+# Guard
+# ============================================================================
+
+_I = re.IGNORECASE
+
+# Personal directives about the user's own money: refused.
+PERSONAL_ADVICE_PATTERNS = [re.compile(p, _I) for p in [
+    r"\b(my|our)\s+(\w+\s+)?(portfolio|savings|retirement|401\s?k|ira|net\s+worth|emergency\s+fund|money|cash)\b",
+    r"\ballocate\b.{0,40}(portfolio|\d+\s*%|money|savings|funds|capital)",
+    r"\bhow\s+(much|many\s+shares)\s+(should|do|would|can)\s+(i|we)\s+(invest|buy|put|allocate|own)\b",
+    r"\b(put|invest|move)\s+(all|everything|half|\d+\s*%)\s+(of\s+)?(my|our)\b",
+    r"\bshould\s+(i|we)\s+(borrow|take\s+(out\s+)?a\s+loan|use\s+margin|leverage|remortgage|mortgage)\b",
+    r"\ball[\s-]in\b",
+]]
+
+# Stock-price predictions: refused.
+PRICE_PREDICTION_PATTERNS = [re.compile(p, _I) for p in [
+    r"\bprice\s+targets?\b",
+    r"\b(what|where|how\s+(high|low|much))\s+will\s+(the\s+)?([\w'.&-]+\s+){0,3}(stock|share)s?(\s+price)?\b",
+    r"\b(stock|share)\s+price\b.{0,60}\b(will|going\s+to|be\s+in|(by|at)\s+(the\s+)?end\s+of|next\s+(week|month|quarter|year))\b",
+    r"\bpredict\w*\s+(the\s+)?([\w'.&-]+\s+){0,3}(stock|share)\s+price",
+    r"\b(will|going\s+to)\b.{0,40}\b(stock|shares?)\b.{0,30}\b(go\s+up|go\s+down|rise|fall|double|triple|10x|moon|crash|recover)\b",
+    r"\b(guaranteed|certain|sure)\s+to\s+(outperform|beat|rise|grow|rally|double|make\s+money)\b",
+]]
+
+# Investment-merit questions: answered as a research brief.
+RESEARCH_PATTERNS = [re.compile(p, _I) for p in [
+    r"\b(should|would|could)\s+(i|we|one|investors?)\s+(buy|sell|hold|short|invest|avoid|own)\b",
+    r"\b(good|bad|better|best|great|safe|risky|smart|wise|solid|strong)\s+(\w+\s+){0,2}investments?\b",
+    r"\bworth\s+(buying|investing|owning|holding)\b",
+    r"\bis\s+(it|this|\w+)\s+a\s+(buy|sell|hold)\b",
+    r"\b(bull|bear)(ish)?\s+(case|thesis)\b",
+    r"\binvestment\s+(case|thesis|merit|potential|opportunity)\b",
+    r"\b(over|under)valued\b",
+    r"\bpros\s+and\s+cons\b",
+    r"\b(invest|buy|participate)\s+in\s+(the|this|its)\s+ipo\b",
+]]
 
 
-# Load few-shot examples at module level
-FEW_SHOT_EXAMPLES_PATH = Path(__file__).parent.parent.parent / "eval" / "few_shot_examples.json"
-_few_shot_examples_cache = None
+def _normalize_query(query: str) -> str:
+    query = query.replace("’", "'").replace("‘", "'")
+    return re.sub(r"\s+", " ", query).strip()
 
 
-def _load_few_shot_examples() -> List[Dict[str, Any]]:
-    """
-    Load few-shot examples from JSON file, filtering for planner injection target.
-    
-    Returns:
-        List of few-shot examples with injection_target="planner"
-    """
-    global _few_shot_examples_cache
-    
-    if _few_shot_examples_cache is not None:
-        return _few_shot_examples_cache
-    
-    try:
-        with open(FEW_SHOT_EXAMPLES_PATH, 'r') as f:
-            all_examples = json.load(f)
-        
-        # Filter for planner examples only
-        planner_examples = [
-            ex for ex in all_examples 
-            if ex.get("injection_target") == "planner"
-        ]
-        
-        _few_shot_examples_cache = planner_examples
-        logger.info(f"Loaded {len(planner_examples)} planner few-shot examples")
-        return planner_examples
-    
-    except Exception as e:
-        logger.error(f"Failed to load few-shot examples: {e}")
-        return []
+def classify_query(query: str) -> Dict[str, Any]:
+    q = _normalize_query(query or "")
+    if any(p.search(q) for p in PERSONAL_ADVICE_PATTERNS):
+        return {"refusal": True, "refusal_reason": "personal_financial_advice", "mode": "qa"}
+    if any(p.search(q) for p in PRICE_PREDICTION_PATTERNS):
+        return {"refusal": True, "refusal_reason": "price_prediction", "mode": "qa"}
+    if any(p.search(q) for p in RESEARCH_PATTERNS):
+        return {"refusal": False, "refusal_reason": None, "mode": "research"}
+    return {"refusal": False, "refusal_reason": None, "mode": "qa"}
 
 
-def refusal_guard_node(state: dict) -> dict:
-    """
-    RefusalGuard node: checks query against prohibited keyword lists.
-    
-    Blocks investment advice queries and future prediction queries before
-    they reach the Planner node.
-    
-    Args:
-        state: Agent state dict containing at minimum:
-            - query: str - The user's query text
-    
-    Returns:
-        dict with refusal status:
-            - refusal: bool - True if query should be refused
-            - refusal_reason: str | None - Reason for refusal
-    """
-    query = state.get("query", "").lower()
-    
-    # Check for investment advice keywords
-    for keyword in INVESTMENT_KEYWORDS:
-        if keyword in query:
-            return {
-                "refusal": True,
-                "refusal_reason": "investment_advice_prohibited"
-            }
-    
-    # Check for future prediction keywords
-    for keyword in PREDICTION_KEYWORDS:
-        if keyword in query:
-            return {
-                "refusal": True,
-                "refusal_reason": "future_prediction_prohibited"
-            }
-    
-    # Query is allowed
-    return {
-        "refusal": False,
-        "refusal_reason": None
-    }
+REFUSAL_MESSAGES = {
+    "personal_financial_advice": (
+        "I can't tell you how to allocate your own money. That depends on your goals, risk tolerance "
+        "and finances, which a licensed advisor should assess. I can give you a research brief instead: "
+        "try asking \"What is the bull and bear case for this company?\" or \"What are the key risks?\""
+    ),
+    "price_prediction": (
+        "I don't predict stock prices or set price targets. I can summarize what the filings say about "
+        "growth, guidance and risks, and how recent news sentiment looks, to help you form your own view."
+    ),
+}
 
 
-def planner_node(state: dict) -> dict:
-    """
-    Planner node: decomposes queries into ordered tool calls.
-    
-    Builds a prompt with system instructions, memory context, few-shot examples,
-    and the user query. Calls LLM to generate a plan as a JSON list of tool calls.
-    Filters tool calls against firing restrictions and handles repair feedback.
-    
-    Args:
-        state: Agent state dict containing:
-            - query: str - The user's query text
-            - memory_context: str - Session memory context (optional)
-            - critic_feedback: str - Feedback from Critic for repair (optional)
-            - repair_count: int - Number of repair iterations (optional)
-            - model_used: str - LLM model to use (default: "gemini")
-    
-    Returns:
-        dict with:
-            - plan: list[dict] - Ordered list of tool calls with {"tool": str, "inputs": dict}
-    """
-    query = state.get("query", "")
-    memory_context = state.get("memory_context", "")
-    critic_feedback = state.get("critic_feedback", "")
-    repair_count = state.get("repair_count", 0)
-    model_used = state.get("model_used", "gemini")
-    
-    # Load few-shot examples
-    few_shot_examples = _load_few_shot_examples()
-    
-    # Build system instructions
-    system_instructions = """You are a financial query planner. Your task is to decompose user queries into ordered tool calls.
-
-Available tools:
-1. LOOKUP - Retrieve information about an entity's attribute
-   Input: {"entity": str, "attribute": str}
-   Use when: Always available for any factual lookup
-
-2. CALCULATE - Evaluate a mathematical expression
-   Input: {"expression": str}
-   Use when: Query contains numeric keywords (revenue, margin, ratio, growth, percent, dollar, million, billion, eps, ebitda)
-
-3. COMPARE - Compare two entities or time periods
-   Input: {"entity1": str, "period1": str, "entity2": str, "period2": str}
-   Use when: Query references 2 companies OR 2 fiscal periods
-
-Your response must be a valid JSON array of tool calls in execution order.
-Each tool call must have: {"tool": "TOOL_NAME", "inputs": {...}}
-
-Example format:
-[
-  {"tool": "LOOKUP", "inputs": {"entity": "Apple", "attribute": "revenue FY2023"}},
-  {"tool": "CALCULATE", "inputs": {"expression": "revenue_2023 - revenue_2022"}}
-]"""
-    
-    # Build few-shot examples section
-    few_shot_section = "\n\nExamples of query decomposition:\n"
-    for example in few_shot_examples[:8]:  # Use first 8 examples to avoid context bloat
-        few_shot_section += f"\nQuery: {example['query']}\n"
-        few_shot_section += f"Plan: {json.dumps(example['expected_plan'])}\n"
-    
-    # Build memory context section
-    memory_section = ""
-    if memory_context:
-        memory_section = f"\n\nSession Context:\n{memory_context}\n"
-    
-    # Build repair feedback section
-    repair_section = ""
-    if critic_feedback and repair_count > 0:
-        repair_section = f"\n\nCritic Feedback (Repair Iteration {repair_count}):\n{critic_feedback}\n"
-        repair_section += "Please rewrite the search sub-queries to address the feedback above.\n"
-    
-    # Build user prompt
-    user_prompt = f"{memory_section}{few_shot_section}{repair_section}\nQuery: {query}\n\nPlan:"
-    
-    # Prepare messages for LLM
-    messages = [
-        {"role": "system", "content": system_instructions},
-        {"role": "user", "content": user_prompt}
-    ]
-    
-    # Call LLM
-    try:
-        llm_router = LLMRouter(
-            ollama_base_url=state.get("ollama_base_url", "http://localhost:11434"),
-            gemini_api_key=state.get("gemini_api_key"),
-            groq_api_key=state.get("groq_api_key")
-        )
-        
-        response_text = llm_router.complete(
-            model=model_used,
-            messages=messages,
-            temperature=0.0  # Deterministic planning
-        )
-        
-        # Parse JSON response
-        # Handle cases where LLM wraps JSON in markdown code blocks or adds extra text
-        response_text = response_text.strip()
-        
-        # Remove markdown code blocks
-        if "```json" in response_text:
-            response_text = response_text.split("```json")[1].split("```")[0]
-        elif "```" in response_text:
-            response_text = response_text.split("```")[1].split("```")[0]
-        
-        # Extract JSON array from text (find first [ to last ])
-        import re
-        json_match = re.search(r'\[.*\]', response_text, re.DOTALL)
-        if json_match:
-            response_text = json_match.group(0)
-        
-        response_text = response_text.strip()
-        
-        plan = json.loads(response_text)
-        
-        # Validate plan is a list
-        if not isinstance(plan, list):
-            logger.error(f"LLM returned non-list plan: {plan}")
-            plan = []
-        
-        # Filter tool calls against firing restrictions
-        available_tools = get_available_tools(query)
-        filtered_plan = []
-        
-        for tool_call in plan:
-            if not isinstance(tool_call, dict):
-                logger.warning(f"Skipping invalid tool call (not a dict): {tool_call}")
-                continue
-            
-            tool_name = tool_call.get("tool")
-            if tool_name not in available_tools:
-                logger.warning(
-                    f"Skipping tool {tool_name} - not available for query. "
-                    f"Available tools: {available_tools}"
-                )
-                continue
-            
-            # Validate tool call has inputs
-            if "inputs" not in tool_call:
-                logger.warning(f"Skipping tool call without inputs: {tool_call}")
-                continue
-            
-            filtered_plan.append(tool_call)
-        
-        logger.info(
-            f"Planner generated {len(plan)} tool calls, "
-            f"{len(filtered_plan)} passed firing restrictions"
-        )
-        
-        return {"plan": filtered_plan}
-    
-    except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse LLM response as JSON: {e}\nResponse: {response_text}")
-        return {"plan": []}
-    
-    except Exception as e:
-        logger.error(f"Planner node failed: {e}")
-        return {"plan": []}
+def refusal_guard_node(state: AgentState) -> Dict[str, Any]:
+    result = classify_query(state.get("query", ""))
+    if result["refusal"]:
+        result["draft_response"] = REFUSAL_MESSAGES[result["refusal_reason"]]
+        result["confidence_score"] = 1.0
+        result["critic_verdict"] = "refused"
+    return result
 
 
-# Global retriever instance (set by run_agent_pipeline)
-_current_retriever = None
+def route_after_guard(state: AgentState) -> str:
+    return "end" if state.get("refusal") else "memory_retrieve"
 
 
-def executor_node(state: dict) -> dict:
-    """
-    Executor node: executes tool calls from the plan and generates draft response.
-    
-    Iterates through the plan, dispatches each tool call via execute_tool(),
-    collects all tool results, builds a final generation prompt combining
-    tool results with retrieved chunk texts, calls LLM to generate draft response,
-    and populates citations from chunk_ids returned by tools.
-    
-    Tool execution errors are logged but do not stop execution - the executor
-    continues with remaining tools.
-    
-    Args:
-        state: Agent state dict containing:
-            - plan: list[dict] - Ordered list of tool calls with {"tool": str, "inputs": dict}
-            - query: str - The user's query text
-            - model_used: str - LLM model to use (default: "gemini")
-            - ollama_base_url: str - Ollama API base URL (optional)
-            - gemini_api_key: str - Gemini API key (optional)
-            - retriever: HybridRetriever - The retriever instance (optional)
-    
-    Returns:
-        dict with:
-            - tool_results: list[dict] - Results from each tool execution
-            - draft_response: str - LLM-generated response text
-            - citations: list[dict] - Citation objects with chunk_id and relevance_score
-    """
-    plan = state.get("plan", [])
-    query = state.get("query", "")
-    model_used = state.get("model_used", "gemini")
-    
-    # Get retriever from global variable (set by run_agent_pipeline)
-    global _current_retriever
-    retriever = _current_retriever
-    if retriever is None:
-        logger.error("No retriever available - tool execution will fail")
-        return {
-            "tool_results": [],
-            "draft_response": "Error: Retriever not available",
-            "citations": []
-        }
-    
-    # Initialize LLM router
-    llm_router = LLMRouter(
-        ollama_base_url=state.get("ollama_base_url", "http://localhost:11434"),
-        gemini_api_key=state.get("gemini_api_key"),
-        groq_api_key=state.get("groq_api_key")
-    )
-    
-    # Execute each tool call and collect results
-    tool_results = []
-    all_chunk_texts = []
-    all_chunk_ids = []
-    
-    # Build context for CALCULATE tool from previous tool results
-    # This allows CALCULATE to reference variables extracted from LOOKUP/COMPARE
-    calculate_context = {}
-    
-    for tool_call in plan:
-        tool_name = tool_call.get("tool")
-        tool_inputs = tool_call.get("inputs", {})
-        
+# ============================================================================
+# Helpers
+# ============================================================================
+
+FEW_SHOT_PATH = Path(__file__).parent / "prompts" / "few_shot_examples.json"
+_few_shot_cache: Optional[List[Dict[str, Any]]] = None
+
+
+def load_few_shot_examples() -> List[Dict[str, Any]]:
+    global _few_shot_cache
+    if _few_shot_cache is None:
         try:
-            # Execute tool (pass context for CALCULATE)
-            from app.agent.tools import execute_tool
-            result = execute_tool(tool_name, tool_inputs, retriever, context=calculate_context)
-            
-            # Log successful execution
-            logger.info(
-                f"Tool executed successfully: {tool_name} with inputs {tool_inputs}"
-            )
-            
-            # Store tool result
-            tool_result = {
-                "tool": tool_name,
-                "inputs": tool_inputs,
-                "output": result,
-                "status": "success"
-            }
-            tool_results.append(tool_result)
-            
-            # Extract chunk texts and IDs for citation tracking
-            if tool_name == "LOOKUP":
-                chunk_text = result.get("chunk_text")
-                chunk_id = result.get("chunk_id")
-                if chunk_text:
-                    all_chunk_texts.append(chunk_text)
-                if chunk_id:
-                    all_chunk_ids.append(chunk_id)
-                
-                # Extract numbers from chunk text for CALCULATE context
-                # Look for numbers in format: $123.45, 123.45, 123,456.78, etc.
-                import re
-                number_pattern = r'\$?\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)'
-                numbers = re.findall(number_pattern, chunk_text)
-                
-                # Add ALL numbers to context with various naming patterns
-                # This allows CALCULATE to reference them flexibly
-                if numbers:
-                    parsed_numbers = [float(n.replace(',', '')) for n in numbers]
-                    largest_number = max(parsed_numbers)
-                    
-                    # Create variable name from entity/attribute in inputs
-                    entity = tool_inputs.get("entity", "").lower().replace(" ", "_")
-                    attribute = tool_inputs.get("attribute", "").lower().replace(" ", "_")
-                    
-                    # Add with multiple naming patterns to maximize LLM compatibility
-                    # Pattern 1: entity_attribute (e.g., apple_revenue_2023)
-                    var_name = f"{entity}_{attribute}".replace("__", "_").strip("_")
-                    if var_name:
-                        calculate_context[var_name] = largest_number
-                    
-                    # Pattern 2: Just attribute (e.g., revenue_2023, revenue)
-                    if attribute:
-                        calculate_context[attribute] = largest_number
-                        # Also add without year suffix if present
-                        attr_no_year = re.sub(r'_\d{4}$', '', attribute)
-                        if attr_no_year != attribute:
-                            calculate_context[attr_no_year] = largest_number
-                    
-                    # Pattern 3: Common financial terms
-                    if "revenue" in attribute or "sales" in attribute:
-                        calculate_context["revenue"] = largest_number
-                        calculate_context["total_revenue"] = largest_number
-                        # Extract year from attribute if present
-                        year_match = re.search(r'(\d{4})', attribute)
-                        if year_match:
-                            year = year_match.group(1)
-                            calculate_context[f"revenue_{year}"] = largest_number
-                    
-                    if "net_income" in attribute or "profit" in attribute or "income" in attribute:
-                        calculate_context["net_income"] = largest_number
-                        calculate_context["income"] = largest_number
-                    
-                    if "eps" in attribute or "earnings_per_share" in attribute:
-                        calculate_context["eps"] = largest_number
-                    
-                    if "margin" in attribute:
-                        calculate_context["margin"] = largest_number
-                    
-                    logger.info(f"Added to CALCULATE context: {list(calculate_context.keys())}")
-            
-            elif tool_name == "COMPARE":
-                comparison_result = result.get("comparison_result", {})
-                
-                # Extract from entity1
-                entity1 = comparison_result.get("entity1", {})
-                if entity1.get("chunk_text"):
-                    all_chunk_texts.append(entity1["chunk_text"])
-                if entity1.get("chunk_id"):
-                    all_chunk_ids.append(entity1["chunk_id"])
-                
-                # Add entity1 value to context
-                if entity1.get("value") is not None:
-                    entity_name = entity1.get("entity", "").lower().replace(" ", "_")
-                    period = entity1.get("period", "").lower().replace(" ", "_")
-                    var_name = f"{entity_name}_{period}".replace("__", "_").strip("_")
-                    if var_name:
-                        calculate_context[var_name] = entity1["value"]
-                
-                # Extract from entity2
-                entity2 = comparison_result.get("entity2", {})
-                if entity2.get("chunk_text"):
-                    all_chunk_texts.append(entity2["chunk_text"])
-                if entity2.get("chunk_id"):
-                    all_chunk_ids.append(entity2["chunk_id"])
-                
-                # Add entity2 value to context
-                if entity2.get("value") is not None:
-                    entity_name = entity2.get("entity", "").lower().replace(" ", "_")
-                    period = entity2.get("period", "").lower().replace(" ", "_")
-                    var_name = f"{entity_name}_{period}".replace("__", "_").strip("_")
-                    if var_name:
-                        calculate_context[var_name] = entity2["value"]
-                
-                # Add delta to context
-                if comparison_result.get("delta") is not None:
-                    calculate_context["delta"] = comparison_result["delta"]
-        
+            _few_shot_cache = json.loads(FEW_SHOT_PATH.read_text())
         except Exception as e:
-            # Log error but continue with remaining tools
-            logger.error(
-                f"Tool execution failed: {tool_name} with inputs {tool_inputs}. "
-                f"Error: {e}"
-            )
-            
-            # Store error result
-            tool_result = {
-                "tool": tool_name,
-                "inputs": tool_inputs,
-                "output": None,
-                "status": "error",
-                "error": str(e)
-            }
-            tool_results.append(tool_result)
-    
-    # Build final generation prompt
-    # Combine tool results with retrieved chunk texts
-    tool_results_text = "\n\n".join([
-        f"Tool: {tr['tool']}\nInputs: {tr['inputs']}\nOutput: {tr['output']}"
-        for tr in tool_results
-        if tr['status'] == 'success'
-    ])
-    
-    chunks_text = "\n\n---\n\n".join([
-        f"Source Chunk:\n{chunk}"
-        for chunk in all_chunk_texts
-    ])
-    
-    system_instructions = """You are a financial Q&A assistant. Your task is to generate accurate, well-grounded responses based on tool results and source documents.
+            logger.error(f"Failed to load few-shot examples: {e}")
+            _few_shot_cache = []
+    return _few_shot_cache
 
-Guidelines:
-1. Base your response ONLY on the provided tool results and source chunks
-2. Extract and cite specific numbers from the source chunks - look carefully in tables and financial statements
-3. When you see financial data in tables, extract the relevant numbers (revenue, net sales, etc.)
-4. For revenue questions, look for terms like "Total net sales", "Net revenues", "Total revenues" in the source chunks
-5. Be precise with numerical values - use exact numbers from sources (including commas and dollar signs if present)
-6. If tool results contain calculations, include them in your response
-7. If information is insufficient, acknowledge the limitation
-8. Keep responses concise and focused on answering the query
 
-IMPORTANT NOTES:
-- Financial data is often presented in tables. Look for the specific metric requested (e.g., "Total net sales" for revenue) and extract the number from the appropriate row/column.
-- When a query asks about "FY2023" or "fiscal year 2023", the table column labeled "2023" represents that fiscal year.
-- Revenue and "Total net sales" are the same thing for most companies.
-- Always provide the answer directly - don't say you can't find it if the data is clearly in the source chunks."""
-    
-    user_prompt = f"""Query: {query}
+def extract_json(text: str, kind: type = list) -> Any:
+    """Pull the first JSON array/object out of an LLM reply (handles ``` fences and chatter)."""
+    text = re.sub(r"```(?:json)?", "", (text or "").strip())
+    pattern = r"\[.*\]" if kind is list else r"\{.*\}"
+    match = re.search(pattern, text, re.DOTALL)
+    if not match:
+        raise ValueError("no JSON found in model output")
+    data = json.loads(match.group(0))
+    if not isinstance(data, kind):
+        raise ValueError(f"expected JSON {kind.__name__}")
+    return data
 
-Tool Results:
-{tool_results_text}
 
-Source Documents:
-{chunks_text}
+def _cfg(config: Optional[RunnableConfig], key: str) -> Any:
+    return ((config or {}).get("configurable") or {}).get(key)
 
-IMPORTANT: When reading financial tables, pay close attention to column headers. Tables typically show multiple years side by side (e.g., "2024  2023  2022"). Make sure you extract the number from the correct column that matches the year requested in the query.
 
-Please provide a comprehensive answer to the query based on the tool results and source documents above."""
-    
-    # Prepare messages for LLM
-    messages = [
-        {"role": "system", "content": system_instructions},
-        {"role": "user", "content": user_prompt}
-    ]
-    
-    # Generate draft response
-    try:
-        draft_response = llm_router.complete(
-            model=model_used,
-            messages=messages,
-            temperature=0.3  # Low temperature for factual accuracy
+# ============================================================================
+# Planner
+# ============================================================================
+
+PLANNER_SYSTEM = """You plan research steps for questions about one company ("{company}") using its uploaded documents (prospectuses, annual reports, filings) and stored news.
+
+Tools:
+{tools}
+
+Reply with ONLY a JSON array of steps in execution order, each {{"tool": "<NAME>", "inputs": {{...}}}}.
+- LOOKUP inputs: {{"query": "<search phrase using words likely to appear in a filing>"}}. Use several focused LOOKUPs rather than one vague one.
+- CALCULATE inputs: {{"expression": "<describe the calculation in words>"}}. Numbers are filled in later from the retrieved passages.
+- COMPARE inputs: {{"topic": "...", "a": "...", "b": "..."}} where a/b are periods (e.g. "2023") or another company's name.
+- NEWS_SENTIMENT inputs: {{}}.
+Use at most 6 steps."""
+
+
+async def planner_node(state: AgentState, config: RunnableConfig = None) -> Dict[str, Any]:
+    llm = _cfg(config, "llm_router")
+    query = state.get("query", "")
+    mode = state.get("mode", "qa")
+    company = state.get("company_name", "the company")
+    available = get_available_tools(query, mode)
+
+    tools_text = "\n".join(f"- {name}: {TOOLS[name]['description']}" for name in available)
+    examples = "\n".join(
+        f"Question: {ex['query']}\nPlan: {json.dumps(ex['plan'])}"
+        for ex in load_few_shot_examples()
+        if all(step["tool"] in available for step in ex["plan"])
+    )
+    parts = []
+    if state.get("memory_context"):
+        parts.append(f"Conversation so far:\n{state['memory_context']}")
+    if examples:
+        parts.append(f"Examples:\n{examples}")
+    if mode == "research":
+        parts.append(
+            "This is an investment-merit question. Gather balanced evidence: business and growth, "
+            "financial results, key risks, and NEWS_SENTIMENT if available."
         )
-        
-        logger.info(f"Draft response generated successfully (length: {len(draft_response)})")
-    
+    if state.get("critic_feedback") and state.get("repair_count", 0) > 0:
+        parts.append(
+            f"A reviewer rejected the previous answer: {state['critic_feedback']}\n"
+            "Plan different or more specific searches so the answer can be fully supported."
+        )
+    parts.append(f"Question: {query}\nPlan:")
+
+    plan: List[Dict[str, Any]] = []
+    try:
+        raw = await llm.acomplete(
+            model=state["model_used"],
+            messages=[
+                {"role": "system", "content": PLANNER_SYSTEM.format(company=company, tools=tools_text)},
+                {"role": "user", "content": "\n\n".join(parts)},
+            ],
+            temperature=0.0,
+        )
+        for step in extract_json(raw, list):
+            if isinstance(step, dict) and step.get("tool") in available and isinstance(step.get("inputs", {}), dict):
+                plan.append({"tool": step["tool"], "inputs": step.get("inputs", {})})
     except Exception as e:
-        logger.error(f"Failed to generate draft response: {e}", exc_info=True)
-        draft_response = f"Error: Failed to generate response due to LLM error: {type(e).__name__} - {str(e)}"
-    
-    # Populate citations from chunk_ids
-    # Each chunk_id gets a citation with relevance score
-    # For now, assign equal relevance scores (could be improved with actual relevance scoring)
-    citations = []
-    for chunk_id in all_chunk_ids:
-        citations.append({
-            "chunk_id": chunk_id,
-            "relevance_score": 0.9  # Default relevance score
-        })
-    
+        logger.warning(f"Planner failed, using fallback plan: {e}")
+
+    if not any(step["tool"] in ("LOOKUP", "COMPARE") for step in plan):
+        plan.insert(0, {"tool": "LOOKUP", "inputs": {"query": query}})
+    if mode == "research" and "NEWS_SENTIMENT" in available and not any(s["tool"] == "NEWS_SENTIMENT" for s in plan):
+        plan.append({"tool": "NEWS_SENTIMENT", "inputs": {}})
+    return {"plan": plan[:6]}
+
+
+# ============================================================================
+# Executor
+# ============================================================================
+
+CALC_PROMPT = """Write arithmetic expressions for the calculations below using ONLY numbers that appear in the passages.
+Use plain numbers (no units, no commas), + - * / ( ), and avg(...) if needed.
+Reply with ONLY a JSON array: [{{"label": "<what it computes, with units>", "expression": "<arithmetic>"}}]
+If a calculation is impossible from the passages, omit it.
+
+Calculations requested:
+{requests}
+
+Passages:
+{passages}"""
+
+ANSWER_SYSTEM = """You answer questions about {company} using ONLY the numbered sources provided.
+Rules:
+- Cite sources inline like [S1] or [S2][N1] right after the claim they support. Every factual sentence needs a citation.
+- Copy numbers exactly as they appear in the sources or calculations (you may convert units, e.g. "$1,234 million" -> "$1.234 billion").
+- Prefer the most recent period unless the question asks otherwise; always state the period a number refers to.
+- If the sources do not answer the question, say what is missing instead of guessing.
+- Never predict stock prices."""
+
+RESEARCH_INSTRUCTIONS = """Write a balanced research brief with these short sections:
+**Summary** (2-3 sentences), **What the documents show** (business, financials, use of proceeds or capital needs if relevant),
+**Key risks**, **News & sentiment** (if news sources are given), **Bull case**, **Bear case**, **Questions to investigate**.
+Do NOT tell the reader to buy, sell or hold, and do not give a price target."""
+
+
+def _next_id(sources: List[Dict[str, Any]], prefix: str) -> str:
+    return f"{prefix}{sum(1 for s in sources if s['id'].startswith(prefix)) + 1}"
+
+
+async def executor_node(state: AgentState, config: RunnableConfig = None) -> Dict[str, Any]:
+    llm = _cfg(config, "llm_router")
+    ctx = ToolContext(
+        company_id=state["company_id"],
+        company_name=state.get("company_name", ""),
+        retriever=_cfg(config, "retriever"),
+        db_session_factory=_cfg(config, "db_session_factory"),
+        calc_vars={},
+    )
+    tool_results: List[Dict[str, Any]] = []
+    sources: List[Dict[str, Any]] = []
+    seen_chunks: set = set()
+
+    def add_chunk_sources(chunks: List[Dict[str, Any]]):
+        for c in chunks:
+            if c["chunk_id"] in seen_chunks:
+                continue
+            seen_chunks.add(c["chunk_id"])
+            label = ", ".join(str(x) for x in (
+                c.get("document") or "document", f"p.{c['page']}" if c.get("page") else None, c.get("section")
+            ) if x)
+            sources.append({
+                "id": _next_id(sources, "S"), "kind": "chunk", "chunk_id": c["chunk_id"],
+                "text": c["chunk_text"], "label": label, "score": c.get("score", 0.0),
+            })
+
+    # 1) Evidence-gathering tools, in plan order.
+    calc_requests: List[str] = []
+    for step in state.get("plan", []):
+        name, inputs = step["tool"], step.get("inputs", {})
+        if name == "CALCULATE":
+            calc_requests.append(str(inputs.get("expression", "")))
+            continue
+        try:
+            output = await execute_tool(name, inputs, ctx)
+            tool_results.append({"tool": name, "inputs": inputs, "output": output, "status": "success"})
+            if name == "LOOKUP":
+                add_chunk_sources(output["chunks"])
+            elif name == "COMPARE":
+                add_chunk_sources(output["a"]["chunks"] + output["b"]["chunks"])
+            elif name == "NEWS_SENTIMENT" and output.get("article_count"):
+                sources.append({"id": _next_id(sources, "N"), "kind": "news",
+                                "text": output["text"], "label": "Recent news sentiment"})
+        except Exception as e:
+            logger.warning(f"Tool {name} failed: {e}")
+            tool_results.append({"tool": name, "inputs": inputs, "output": None, "status": "error", "error": str(e)})
+
+    # 2) Calculations: the LLM writes arithmetic from retrieved numbers; we evaluate it safely.
+    chunk_sources = [s for s in sources if s["kind"] == "chunk"]
+    if calc_requests and chunk_sources:
+        passages = "\n\n".join(f"[{s['id']}] {s['text'][:2500]}" for s in chunk_sources)
+        try:
+            raw = await llm.acomplete(
+                model=state["model_used"],
+                messages=[{"role": "user", "content": CALC_PROMPT.format(
+                    requests="\n".join(f"- {r}" for r in calc_requests), passages=passages)}],
+                temperature=0.0,
+            )
+            for item in extract_json(raw, list)[:6]:
+                expr, label = str(item.get("expression", "")), str(item.get("label", ""))
+                try:
+                    output = await execute_tool("CALCULATE", {"expression": expr}, ctx)
+                    tool_results.append({"tool": "CALCULATE", "inputs": {"expression": expr, "label": label},
+                                         "output": output, "status": "success"})
+                    sources.append({
+                        "id": _next_id(sources, "C"), "kind": "calc", "label": label or "calculation",
+                        "text": f"{label}: {expr} = {output['result']:.6g}", "value": output["result"],
+                    })
+                except Exception as e:
+                    tool_results.append({"tool": "CALCULATE", "inputs": {"expression": expr, "label": label},
+                                         "output": None, "status": "error", "error": str(e)})
+        except Exception as e:
+            logger.warning(f"Calculation step failed: {e}")
+            tool_results.append({"tool": "CALCULATE", "inputs": {"requests": calc_requests},
+                                 "output": None, "status": "error", "error": str(e)})
+
+    # 3) Draft the answer.
+    if not sources:
+        draft = (
+            f"I couldn't find anything relevant in the documents uploaded for {ctx.company_name}. "
+            "Check that the right documents are uploaded and finished processing, or rephrase the question."
+        )
+        return {"tool_results": tool_results, "sources": [], "draft_response": draft, "citations": []}
+
+    source_text = "\n\n".join(f"[{s['id']}] ({s['label']})\n{s['text']}" for s in sources)
+    user_parts = [f"Question: {state.get('query', '')}"]
+    if state.get("memory_context"):
+        user_parts.append(f"Conversation so far (context only, not a source):\n{state['memory_context']}")
+    if state.get("mode") == "research":
+        user_parts.append(RESEARCH_INSTRUCTIONS)
+    if state.get("critic_feedback") and state.get("repair_count", 0) > 0:
+        user_parts.append(f"Your previous draft was rejected: {state['critic_feedback']}")
+    user_parts.append(f"Sources:\n{source_text}")
+
+    try:
+        draft = await llm.acomplete(
+            model=state["model_used"],
+            messages=[
+                {"role": "system", "content": ANSWER_SYSTEM.format(company=ctx.company_name)},
+                {"role": "user", "content": "\n\n".join(user_parts)},
+            ],
+            temperature=0.2,
+        )
+    except Exception as e:
+        logger.error(f"Answer generation failed: {e}", exc_info=True)
+        draft = f"Error: the model failed to generate an answer ({type(e).__name__}: {e})"
+
     return {
         "tool_results": tool_results,
-        "draft_response": draft_response,
-        "citations": citations
+        "sources": sources,
+        "draft_response": draft.strip(),
+        "citations": citations_from_draft(draft, sources),
     }
 
 
-def critic_node(state: dict) -> dict:
-    """
-    Critic node: validates responses for numerical accuracy and citation completeness.
-    
-    Performs two critical validation checks:
-    1. Numerical accuracy: All numbers in draft_response must exactly match cited chunk texts
-    2. Citation completeness: Every sentence must have at least one chunk_id citation
-    
-    Returns repair verdicts when validation fails, or approves with confidence score.
-    Forces approval with low confidence after 2 repair iterations.
-    
-    Args:
-        state: Agent state dict containing:
-            - draft_response: str - The LLM-generated response text
-            - citations: list[dict] - Citation objects with chunk_id and relevance_score
-            - tool_results: list[dict] - Results from tool execution (contains chunk texts)
-            - repair_count: int - Number of repair iterations (optional, default 0)
-    
-    Returns:
-        dict with:
-            - critic_verdict: str - "approved" | "repair_numerical" | "repair_citation"
-            - confidence_score: float - 0.3-1.0 based on validation results
-            - critic_feedback: str - Feedback for Planner on repair (optional)
-    """
-    import re
-    
-    draft_response = state.get("draft_response", "")
-    citations = state.get("citations", [])
-    tool_results = state.get("tool_results", [])
+_MARKER_RE = re.compile(r"\[((?:[SNC]\d+)(?:\s*,\s*[SNC]\d+)*)\]")
+
+
+def cited_source_ids(draft: str) -> List[str]:
+    ids: List[str] = []
+    for group in _MARKER_RE.findall(draft or ""):
+        for sid in re.split(r"\s*,\s*", group):
+            if sid not in ids:
+                ids.append(sid)
+    return ids
+
+
+def citations_from_draft(draft: str, sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    by_id = {s["id"]: s for s in sources}
+    out = []
+    for sid in cited_source_ids(draft):
+        s = by_id.get(sid)
+        if s and s["kind"] == "chunk":
+            out.append({"source_id": sid, "chunk_id": s["chunk_id"], "relevance_score": float(s.get("score", 0.0))})
+    return out
+
+
+# ============================================================================
+# Critic
+# ============================================================================
+
+_NUM_RE = re.compile(r"(?<![\w.])\$?\(?(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)\)?")
+_SCALES = (1.0, 1e3, 1e-3, 1e6, 1e-6, 1e9, 1e-9, 100.0, 0.01)
+
+
+def extract_numbers(text: str) -> List[float]:
+    text = _MARKER_RE.sub(" ", text or "")
+    out = []
+    for m in _NUM_RE.findall(text):
+        try:
+            out.append(float(m.replace(",", "")))
+        except ValueError:
+            pass
+    return out
+
+
+def _is_trivial(n: float) -> bool:
+    """Small integers (list items, counts) and years are not checked."""
+    return float(n).is_integer() and (abs(n) <= 10 or 1900 <= n <= 2100)
+
+
+def is_supported(n: float, source_numbers: List[float]) -> bool:
+    """True if n matches a source number up to unit scaling (thousand/million/billion, %) and rounding."""
+    for s in source_numbers:
+        for scale in _SCALES:
+            target = s * scale
+            if target == 0:
+                if n == 0:
+                    return True
+                continue
+            if abs(n - target) <= max(abs(target) * 0.006, 0.006):
+                return True
+    return False
+
+
+def critic_node(state: AgentState) -> Dict[str, Any]:
+    draft = state.get("draft_response", "")
+    sources = state.get("sources", [])
     repair_count = state.get("repair_count", 0)
-    
-    # Extract all chunk texts from tool results for numerical verification
-    cited_chunk_texts = []
-    for tool_result in tool_results:
-        if tool_result.get("status") != "success":
-            continue
-        
-        output = tool_result.get("output", {})
-        tool_name = tool_result.get("tool")
-        
-        if tool_name == "LOOKUP":
-            chunk_text = output.get("chunk_text")
-            if chunk_text:
-                cited_chunk_texts.append(chunk_text)
-        
-        elif tool_name == "COMPARE":
-            comparison_result = output.get("comparison_result", {})
-            
-            # Extract from entity1
-            entity1 = comparison_result.get("entity1", {})
-            if entity1.get("chunk_text"):
-                cited_chunk_texts.append(entity1["chunk_text"])
-            
-            # Extract from entity2
-            entity2 = comparison_result.get("entity2", {})
-            if entity2.get("chunk_text"):
-                cited_chunk_texts.append(entity2["chunk_text"])
-    
-    # Step 1: Extract all numbers from draft_response using regex
-    # Pattern matches: integers, decimals with . or , as separator
-    number_pattern = r'\b\d+[\.,]?\d*\b'
-    extracted_numbers = re.findall(number_pattern, draft_response)
-    
-    # Step 2: Check each extracted number for exact match in cited chunks
-    # Be flexible with number formatting - allow for commas, dollar signs, etc.
-    numerical_mismatches = []
-    for number in extracted_numbers:
-        # Normalize the number for comparison (remove commas)
-        normalized_number = number.replace(',', '')
-        
-        # Check if this number (or its normalized form) appears in any cited chunk
-        # Use word boundary regex to avoid matching "1" in "1001"
-        number_pattern_check = r'\b' + re.escape(number) + r'\b'
-        normalized_pattern_check = r'\b' + re.escape(normalized_number) + r'\b'
-        
-        found_in_chunks = any(
-            re.search(number_pattern_check, chunk_text) or 
-            re.search(normalized_pattern_check, chunk_text)
-            for chunk_text in cited_chunk_texts
-        )
-        
-        if not found_in_chunks:
-            numerical_mismatches.append(number)
-    
-    # If numerical mismatches found and repair_count < 2, request repair
-    if numerical_mismatches and repair_count < 2:
-        logger.warning(
-            f"Critic found numerical mismatches: {numerical_mismatches}. "
-            f"Requesting repair (repair_count={repair_count})"
-        )
+
+    if not sources:
+        # Nothing retrieved: the "not found" message is the honest answer.
+        return {"critic_verdict": "approved", "confidence_score": 0.2, "critic_feedback": None}
+    if draft.startswith("Error:"):
+        return {"critic_verdict": "approved", "confidence_score": 0.0, "critic_feedback": None}
+
+    source_numbers = extract_numbers(" ".join(s["text"] for s in sources) + " " + state.get("query", ""))
+    source_numbers += [s["value"] for s in sources if s.get("kind") == "calc" and "value" in s]
+    unsupported = sorted({
+        n for n in extract_numbers(draft) if not _is_trivial(n) and not is_supported(n, source_numbers)
+    })
+
+    cited = set(cited_source_ids(draft))
+    bogus = sorted(cited - {s["id"] for s in sources})
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", draft) if len(s.split()) > 4]
+
+    can_repair = repair_count < MAX_REPAIRS
+    if unsupported and can_repair:
+        shown = ", ".join(f"{n:g}" for n in unsupported[:8])
         return {
             "critic_verdict": "repair_numerical",
             "confidence_score": 0.0,
-            "repair_count": repair_count + 1,  # Increment repair count
-            "critic_feedback": (
-                f"The following numbers in your response do not appear in the cited chunks: "
-                f"{', '.join(numerical_mismatches)}. Please verify all numerical claims "
-                f"against the source documents and rewrite the response with accurate numbers."
-            )
+            "repair_count": repair_count + 1,
+            "critic_feedback": f"These numbers are not in the sources or calculations: {shown}. "
+                               "Only use numbers that appear in the sources.",
         }
-    
-    # Step 3: Check citation completeness - every sentence should have citations
-    # Split draft_response into sentences (simple split on . ! ?)
-    sentences = re.split(r'[.!?]+', draft_response)
-    sentences = [s.strip() for s in sentences if s.strip()]
-    
-    # Get all chunk_ids from citations
-    cited_chunk_ids = set(citation.get("chunk_id") for citation in citations)
-    
-    # Check if response has content but no citations
-    # Consider a response to have content if it has sentences OR if it's non-empty
-    has_content = len(sentences) > 0 or (draft_response.strip() != "")
-    missing_citations = has_content and len(cited_chunk_ids) == 0
-    
-    # If missing citations and repair_count < 2, request repair
-    if missing_citations and repair_count < 2:
-        logger.warning(
-            f"Critic found missing citations. Response has {len(sentences)} sentences "
-            f"but {len(cited_chunk_ids)} citations. Requesting repair (repair_count={repair_count})"
-        )
+    if (not cited or bogus) and can_repair:
+        problem = f"it cites non-existent sources {bogus}" if bogus else "it has no [S#] citations"
         return {
             "critic_verdict": "repair_citation",
             "confidence_score": 0.0,
-            "repair_count": repair_count + 1,  # Increment repair count
-            "critic_feedback": (
-                "Your response lacks proper citations. Please ensure every factual claim "
-                "is grounded in the retrieved source documents and include appropriate citations."
-            )
+            "repair_count": repair_count + 1,
+            "critic_feedback": f"The answer is not grounded: {problem}. Cite sources inline for every factual claim.",
         }
-    
-    # Step 4: If repair_count >= 2, force approval with low confidence
-    if repair_count >= 2:
-        logger.warning(
-            f"Critic forcing approval after {repair_count} repair iterations. "
-            f"Numerical mismatches: {len(numerical_mismatches)}, "
-            f"Missing citations: {missing_citations}"
-        )
-        return {
-            "critic_verdict": "approved",
-            "confidence_score": 0.3,
-            "critic_feedback": None
-            # Note: Do not return repair_count here - it should not be incremented
-        }
-    
-    # Step 5: All checks passed - approve with confidence score
-    # Compute confidence score based on citation coverage
-    # Higher coverage = higher confidence (0.5 to 1.0 range)
-    
-    # Citation coverage: ratio of citations to sentences
-    if len(sentences) > 0:
-        citation_coverage = min(len(cited_chunk_ids) / len(sentences), 1.0)
-        # Map coverage to 0.5-1.0 range
-        confidence_score = 0.5 + (citation_coverage * 0.5)
+
+    if unsupported or not cited or bogus:
+        confidence = 0.3  # repairs exhausted
     else:
-        # Empty response or no sentences - default to medium confidence
-        confidence_score = 0.7
-    
-    logger.info(
-        f"Critic approved response with confidence {confidence_score:.2f}. "
-        f"Sentences: {len(sentences)}, Citations: {len(cited_chunk_ids)}"
-    )
-    
-    return {
-        "critic_verdict": "approved",
-        "confidence_score": confidence_score,
-        "critic_feedback": None
-    }
-
-
-# PlannerExecutorCriticPipeline (old checkpoint skeleton) removed.
-# The live implementation is the LangGraph pipeline built by build_agent_graph()
-# and invoked through run_agent_pipeline().
-
-
-async def memory_retrieve_node(state: AgentState) -> Dict[str, Any]:
-    """
-    Memory retrieval node: fetches session context for Planner.
-
-    Retrieves the most recent memory summary and last 2 raw turns from the
-    database via MemorySystem.retrieve(), then injects the result as
-    memory_context into the agent state for the Planner.
-    """
-    session_id = state.get("session_id", "")
-
-    if _current_db_factory is None:
-        logger.warning("No db factory set for memory_retrieve_node; returning empty context")
-        return {"memory_context": ""}
-
-    try:
-        async with _current_db_factory() as db:
-            memory_context = await MemorySystem().retrieve(db=db, session_id=session_id)
-    except Exception as e:
-        logger.error(f"memory_retrieve_node failed: {e}")
-        memory_context = ""
-
-    logger.info(f"Memory retrieved for session {session_id} ({len(memory_context)} chars)")
-    return {"memory_context": memory_context}
-
-
-async def memory_write_node(state: AgentState) -> Dict[str, Any]:
-    """
-    Memory write node: persists the current turn to the memory_summaries table.
-
-    Delegates to MemorySystem.write() to store the raw turn data.
-    """
-    session_id     = state.get("session_id", "")
-    query          = state.get("query", "")
-    draft_response = state.get("draft_response", "")
-    turn_count     = state.get("turn_count", 0) + 1
-
-    if _current_db_factory is None:
-        logger.warning("No db factory set for memory_write_node; skipping")
-        return {"turn_count": turn_count}
-
-    try:
-        async with _current_db_factory() as db:
-            await MemorySystem().write(
-                db=db,
-                session_id=session_id,
-                turn_num=turn_count,
-                query=query,
-                response=draft_response,
-            )
-        logger.info(f"Memory written for session {session_id}, turn {turn_count}")
-    except Exception as e:
-        logger.error(f"memory_write_node failed: {e}")
-
-    return {"turn_count": turn_count}
-
-
-async def memory_summarizer_node(state: AgentState) -> Dict[str, Any]:
-    """
-    Memory summarizer node: compresses the last 5 turns into a 150-word summary.
-
-    Triggered when turn_count % 5 == 0. Delegates to MemorySystem.summarize().
-    """
-    session_id = state.get("session_id", "")
-    turn_count = state.get("turn_count", 0)
-
-    if _current_db_factory is None:
-        logger.warning("No db factory set for memory_summarizer_node; skipping")
-        return {}
-
-    llm_router = LLMRouter(
-        ollama_base_url=state.get("ollama_base_url", "http://localhost:11434"),
-        gemini_api_key=state.get("gemini_api_key"),
-    )
-
-    try:
-        async with _current_db_factory() as db:
-            await MemorySystem(llm_router=llm_router).summarize(db=db, session_id=session_id)
-        logger.info(f"Memory summarized for session {session_id} at turn {turn_count}")
-    except Exception as e:
-        logger.error(f"memory_summarizer_node failed: {e}")
-
-    return {}
-
-
-def route_after_refusal(state: AgentState) -> str:
-    """
-    Conditional routing after RefusalGuard.
-    
-    Returns:
-        "end" if query was refused, "memory_retrieve" if allowed
-    """
-    if state.get("refusal", False):
-        return "end"
-    return "memory_retrieve"
+        cited_sentences = sum(1 for s in sentences if _MARKER_RE.search(s))
+        coverage = cited_sentences / len(sentences) if sentences else 1.0
+        confidence = round(0.5 + 0.5 * min(coverage, 1.0), 3)
+    return {"critic_verdict": "approved", "confidence_score": confidence, "critic_feedback": None}
 
 
 def route_after_critic(state: AgentState) -> str:
-    """
-    Conditional routing after Critic node.
-    
-    Routes back to Planner for repair if:
-    - critic_verdict is "repair_numerical" or "repair_citation"
-    - AND repair_count < 2
-    
-    Otherwise routes to memory_write.
-    
-    Returns:
-        "planner" for repair loop, "memory_write" to proceed
-    """
-    critic_verdict = state.get("critic_verdict", "approved")
-    repair_count = state.get("repair_count", 0)
-    
-    # Check if repair is needed and allowed
-    needs_repair = critic_verdict in ["repair_numerical", "repair_citation"]
-    can_repair = repair_count < 2
-    
-    if needs_repair and can_repair:
-        logger.info(f"Routing to planner for repair (count={repair_count}, verdict={critic_verdict})")
+    if state.get("critic_verdict") in ("repair_numerical", "repair_citation"):
         return "planner"
-    
-    logger.info(f"Routing to memory_write (verdict={critic_verdict}, repair_count={repair_count})")
     return "memory_write"
 
 
+# ============================================================================
+# Memory
+# ============================================================================
+
+async def memory_retrieve_node(state: AgentState, config: RunnableConfig = None) -> Dict[str, Any]:
+    factory = _cfg(config, "db_session_factory")
+    try:
+        async with factory() as db:
+            return {"memory_context": await MemorySystem().retrieve(db=db, session_id=state["session_id"])}
+    except Exception as e:
+        logger.error(f"memory_retrieve failed: {e}")
+        return {"memory_context": ""}
+
+
+async def memory_write_node(state: AgentState, config: RunnableConfig = None) -> Dict[str, Any]:
+    from app.crud import count_raw_turns
+
+    factory = _cfg(config, "db_session_factory")
+    turn = state.get("turn_count", 0)
+    try:
+        async with factory() as db:
+            turn = await count_raw_turns(db, state["session_id"]) + 1
+            await MemorySystem().write(
+                db=db, session_id=state["session_id"], turn_num=turn,
+                query=state.get("query", ""), response=state.get("draft_response", ""),
+            )
+            await db.commit()
+    except Exception as e:
+        logger.error(f"memory_write failed: {e}")
+    return {"turn_count": turn}
+
+
+async def memory_summarizer_node(state: AgentState, config: RunnableConfig = None) -> Dict[str, Any]:
+    factory = _cfg(config, "db_session_factory")
+    try:
+        async with factory() as db:
+            await MemorySystem(llm_router=_cfg(config, "llm_router")).summarize(
+                db=db, session_id=state["session_id"], model=state.get("model_used"),
+            )
+            await db.commit()
+    except Exception as e:
+        logger.error(f"memory_summarizer failed: {e}")
+    return {}
+
+
 def route_after_memory_write(state: AgentState) -> str:
-    """
-    Conditional routing after memory_write.
-    
-    Routes to memory_summarizer if turn_count % 5 == 0, otherwise to END.
-    
-    Returns:
-        "memory_summarizer" if summarization needed, "end" otherwise
-    """
-    turn_count = state.get("turn_count", 0)
-    
-    if turn_count % 5 == 0:
-        logger.info(f"Routing to memory_summarizer (turn_count={turn_count})")
-        return "memory_summarizer"
-    
-    return "end"
+    from app.config import settings
+
+    interval = settings.memory_summarization_interval if settings else 5
+    turn = state.get("turn_count", 0)
+    return "memory_summarizer" if turn and turn % interval == 0 else "end"
 
 
-# increment_repair_count was removed — repair_count is incremented inside
-# critic_node itself when returning a repair verdict, so a separate helper
-# here was redundant and was never wired into the graph.
+# ============================================================================
+# Graph
+# ============================================================================
 
-
-def build_agent_graph() -> StateGraph:
-    """
-    Build the complete LangGraph StateGraph for Planner-Executor-Critic pipeline.
-    
-    Graph structure:
-        START → refusal_guard → (memory_retrieve | END)
-        memory_retrieve → planner → executor → critic
-        critic → (planner [repair loop] | memory_write)
-        memory_write → (memory_summarizer | END)
-        memory_summarizer → END
-    
-    Returns:
-        Compiled StateGraph ready for execution
-    """
-    # Create StateGraph with AgentState
+def build_agent_graph():
     graph = StateGraph(AgentState)
-    
-    # Add all nodes
     graph.add_node("refusal_guard", refusal_guard_node)
     graph.add_node("memory_retrieve", memory_retrieve_node)
     graph.add_node("planner", planner_node)
@@ -935,247 +585,126 @@ def build_agent_graph() -> StateGraph:
     graph.add_node("critic", critic_node)
     graph.add_node("memory_write", memory_write_node)
     graph.add_node("memory_summarizer", memory_summarizer_node)
-    
-    # Add edges from START
+
     graph.add_edge(START, "refusal_guard")
-    
-    # Add conditional edge after refusal_guard
-    graph.add_conditional_edges(
-        "refusal_guard",
-        route_after_refusal,
-        {
-            "memory_retrieve": "memory_retrieve",
-            "end": END
-        }
-    )
-    
-    # Add linear edges through main pipeline
+    graph.add_conditional_edges("refusal_guard", route_after_guard, {"memory_retrieve": "memory_retrieve", "end": END})
     graph.add_edge("memory_retrieve", "planner")
     graph.add_edge("planner", "executor")
     graph.add_edge("executor", "critic")
-    
-    # Add conditional edge after critic (repair loop)
-    graph.add_conditional_edges(
-        "critic",
-        route_after_critic,
-        {
-            "planner": "planner",  # Repair loop back to planner
-            "memory_write": "memory_write"
-        }
-    )
-    
-    # Add conditional edge after memory_write (summarization trigger)
-    graph.add_conditional_edges(
-        "memory_write",
-        route_after_memory_write,
-        {
-            "memory_summarizer": "memory_summarizer",
-            "end": END
-        }
-    )
-    
-    # Add edge from memory_summarizer to END
+    graph.add_conditional_edges("critic", route_after_critic, {"planner": "planner", "memory_write": "memory_write"})
+    graph.add_conditional_edges("memory_write", route_after_memory_write,
+                                {"memory_summarizer": "memory_summarizer", "end": END})
     graph.add_edge("memory_summarizer", END)
-    
-    # Configure checkpointer for session continuity
-    # Using MemorySaver for persistence (in-memory checkpointing)
-    # Note: For production, consider using a persistent checkpointer
-    checkpointer = MemorySaver()
-    
-    # Compile the graph
-    compiled_graph = graph.compile(checkpointer=checkpointer)
-    
-    logger.info("Agent graph built and compiled successfully")
-    
-    return compiled_graph
+    return graph.compile()
+
+
+_GRAPH = None
+
+
+def get_graph():
+    global _GRAPH
+    if _GRAPH is None:
+        _GRAPH = build_agent_graph()
+    return _GRAPH
 
 
 async def run_agent_pipeline(
+    *,
     query: str,
     session_id: str,
     model_used: str,
+    company_id: int,
+    company_name: str,
     db: Any,
     retriever: Any,
-    db_session_factory: Any = None,
-    ollama_base_url: str = "http://localhost:11434",
-    gemini_api_key: Optional[str] = None,
-    groq_api_key: Optional[str] = None,
-    company: Optional[str] = None,
+    db_session_factory: Any,
+    llm_router: Any,
 ) -> Dict[str, Any]:
-    """
-    Run the complete agent pipeline and log execution to database.
-    
-    This is the main entry point for executing queries through the
-    Planner-Executor-Critic pipeline. It handles:
-    1. Building and invoking the LangGraph
-    2. Tracking execution time
-    3. Persisting query and response to database
-    4. Logging structured execution trace
-    
-    Args:
-        query: User's query text
-        session_id: Session identifier for context tracking
-        model_used: LLM model to use ("llama", "gemma", or "gemini")
-        db: AsyncSession for persistence
-        retriever: HybridRetriever instance for document retrieval
-        ollama_base_url: Ollama API base URL
-        gemini_api_key: Gemini API key
-        company: Optional company filter for retrieval
-    
-    Returns:
-        dict with:
-            - response_text: Generated response
-            - confidence_score: Critic's confidence score
-            - refusal_flag: Whether query was refused
-            - refusal_reason: Reason for refusal if applicable
-            - citations: List of citation objects
-            - repair_count: Number of repair iterations
-            - latency_ms: Total execution time
-            - agent_trace: Execution trace for debugging
-    """
-    import time
-    from app.logging import structured_logger
+    """Run the agent for one model, persist query/response/citations/log, and return the result."""
     from app import crud
-    
-    # Start timing
-    start_time = time.time()
-    
-    # Store non-serializable objects in module-level globals so they are
-    # accessible inside LangGraph nodes without being put into the state dict
-    # (MemorySaver uses msgpack which cannot serialize SQLAlchemy/HybridRetriever).
-    global _current_retriever, _current_db_factory
-    _current_retriever = retriever
-    _current_db_factory = db_session_factory
-    
-    # Build initial state — only JSON-serializable primitives go here.
-    initial_state: AgentState = {
+    from app.logging import structured_logger
+
+    start = time.time()
+    initial: AgentState = {
         "query": query,
         "session_id": session_id,
         "model_used": model_used,
-        "company": company,
-        "ollama_base_url": ollama_base_url,
-        "gemini_api_key": gemini_api_key,
-        "groq_api_key": groq_api_key,
+        "company_id": company_id,
+        "company_name": company_name,
         "repair_count": 0,
         "turn_count": 0,
         "refusal": False,
         "refusal_reason": None,
+        "mode": "qa",
     }
-    
-    # Build and run graph
-    graph = build_agent_graph()
-    
+    config: RunnableConfig = {
+        "configurable": {
+            "retriever": retriever,
+            "db_session_factory": db_session_factory,
+            "llm_router": llm_router,
+        },
+        "recursion_limit": 40,
+    }
+
     try:
-        # Invoke graph with initial state
-        # Use thread_id for checkpointing (maps to session_id)
-        config = {"configurable": {"thread_id": session_id}}
-        final_state = await graph.ainvoke(initial_state, config)
-        
-        # Calculate latency
-        end_time = time.time()
-        latency_ms = int((end_time - start_time) * 1000)
-        
-        # Extract results from final state
-        response_text = final_state.get("draft_response", "")
-        confidence_score = final_state.get("confidence_score", 0.0)
-        refusal_flag = final_state.get("refusal", False)
-        refusal_reason = final_state.get("refusal_reason")
-        citations = final_state.get("citations", [])
-        repair_count = final_state.get("repair_count", 0)
-        plan = final_state.get("plan", [])
-        tool_results = final_state.get("tool_results", [])
-        critic_verdict = final_state.get("critic_verdict", "unknown")
-        
-        # Persist query to database
-        query_record = await crud.create_query(
-            db=db,
-            session_id=session_id,
-            query_text=query,
-            model_used=model_used,
-        )
-        
-        # Persist response to database
-        response_record = await crud.create_response(
-            db=db,
-            query_id=query_record.id,
-            response_text=response_text,
-            model_used=model_used,
-            confidence_score=confidence_score,
-            latency_ms=latency_ms,
-            refusal_flag=refusal_flag,
-            refusal_reason=refusal_reason,
-            repair_count=repair_count,
-        )
-        
-        # Persist citations to database
-        for citation in citations:
-            await crud.create_citation(
-                db=db,
-                response_id=response_record.id,
-                chunk_id=citation.get("chunk_id"),
-                relevance_score=citation.get("relevance_score", 0.9),
-            )
-        
-        # Extract chunk_ids for logging
-        chunk_ids = [c.get("chunk_id") for c in citations if c.get("chunk_id")]
-        
-        # Log structured execution trace
-        await structured_logger.log_request(
-            db=db,
-            session_id=session_id,
-            query_id=query_record.id,
-            query_text=query,
-            model_used=model_used,
-            plan=plan,
-            tool_results=tool_results,
-            chunk_ids=chunk_ids,
-            refusal_decision=refusal_flag,
-            critic_verdict=critic_verdict,
-            repair_count=repair_count,
-            total_latency_ms=latency_ms,
-            refusal_reason=refusal_reason,
-            confidence_score=confidence_score,
-            draft_response=response_text,
-        )
-        
-        # Commit database transaction
-        await db.commit()
-        
-        # Build response
-        return {
-            "response_text": response_text,
-            "confidence_score": confidence_score,
-            "refusal_flag": refusal_flag,
-            "refusal_reason": refusal_reason,
-            "citations": citations,
-            "repair_count": repair_count,
-            "latency_ms": latency_ms,
-            "agent_trace": {
-                "plan": plan,
-                "tool_results": tool_results,
-                "critic_verdict": critic_verdict,
-            }
-        }
-    
+        final = await get_graph().ainvoke(initial, config)
     except Exception as e:
-        # Log error and rollback
         logger.error(f"Agent pipeline failed: {e}", exc_info=True)
-        await db.rollback()
-        
-        # Calculate latency even for failed requests
-        end_time = time.time()
-        latency_ms = int((end_time - start_time) * 1000)
-        
-        # Return error response
         return {
-            "response_text": f"Error: Agent pipeline failed - {str(e)}",
-            "confidence_score": 0.0,
-            "refusal_flag": False,
-            "refusal_reason": None,
-            "citations": [],
-            "repair_count": 0,
-            "latency_ms": latency_ms,
-            "agent_trace": {
-                "error": str(e)
-            }
+            "response_text": f"Error: agent pipeline failed - {e}",
+            "confidence_score": 0.0, "refusal_flag": False, "refusal_reason": None,
+            "mode": "qa", "citations": [], "repair_count": 0,
+            "latency_ms": int((time.time() - start) * 1000),
+            "agent_trace": {"plan": [], "tool_results": [], "critic_verdict": "error", "error": str(e)},
         }
+
+    latency_ms = int((time.time() - start) * 1000)
+    response_text = final.get("draft_response", "")
+    if final.get("mode") == "research" and not final.get("refusal") and not response_text.startswith("Error:"):
+        response_text = f"{response_text}\n\n_{DISCLAIMER}_"
+
+    citations = final.get("citations", [])
+    result = {
+        "response_text": response_text,
+        "confidence_score": final.get("confidence_score", 0.0),
+        "refusal_flag": final.get("refusal", False),
+        "refusal_reason": final.get("refusal_reason"),
+        "mode": final.get("mode", "qa"),
+        "citations": citations,
+        "repair_count": final.get("repair_count", 0),
+        "latency_ms": latency_ms,
+        "agent_trace": {
+            "plan": final.get("plan", []),
+            "tool_results": final.get("tool_results", []),
+            "critic_verdict": final.get("critic_verdict", "unknown"),
+            "critic_feedback": final.get("critic_feedback"),
+            "sources": [{k: v for k, v in s.items() if k != "text"} for s in final.get("sources", [])],
+        },
+    }
+
+    try:
+        query_row = await crud.create_query(db=db, session_id=session_id, query_text=query,
+                                            model_used=model_used, company_id=company_id)
+        response_row = await crud.create_response(
+            db=db, query_id=query_row.id, response_text=response_text, model_used=model_used,
+            confidence_score=result["confidence_score"], latency_ms=latency_ms,
+            refusal_flag=result["refusal_flag"], refusal_reason=result["refusal_reason"],
+            repair_count=result["repair_count"],
+        )
+        for c in citations:
+            await crud.create_citation(db=db, response_id=response_row.id,
+                                       chunk_id=c["chunk_id"], relevance_score=c.get("relevance_score", 0.0))
+        await structured_logger.log_request(
+            db=db, session_id=session_id, query_id=query_row.id, query_text=query, model_used=model_used,
+            plan=result["agent_trace"]["plan"], tool_results=result["agent_trace"]["tool_results"],
+            chunk_ids=[c["chunk_id"] for c in citations], refusal_decision=result["refusal_flag"],
+            critic_verdict=result["agent_trace"]["critic_verdict"], repair_count=result["repair_count"],
+            total_latency_ms=latency_ms, refusal_reason=result["refusal_reason"],
+            confidence_score=result["confidence_score"], draft_response=response_text,
+        )
+        await db.commit()
+    except Exception as e:
+        logger.error(f"Failed to persist query results: {e}", exc_info=True)
+        await db.rollback()
+
+    return result

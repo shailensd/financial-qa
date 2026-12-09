@@ -1,536 +1,176 @@
-"""
-Integration tests for FastAPI endpoints.
-
-Tests all API endpoints using httpx.AsyncClient with a test database.
-"""
+import asyncio
+import json
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
-import uuid
-from datetime import datetime
-from httpx import AsyncClient, ASGITransport
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
-from sqlalchemy.pool import StaticPool
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from httpx import ASGITransport, AsyncClient
 
-from app.main import app
-from app.database import Base, get_db
-from app.models import Document, Chunk, Query, Response, Citation, Log
-from app import crud
+from app import main
+from app.database import get_db
+from app.services.ingestion import ingest_document
+from tests.conftest import SAMPLE_FILING, FakeLLM
 
 
-# Test database URL (in-memory SQLite)
-TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
-
-
-# Create test engine and session factory
-test_engine = create_async_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-
-TestSessionLocal = async_sessionmaker(
-    test_engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-    autocommit=False,
-    autoflush=False,
-)
-
-
-async def override_get_db():
-    """Override database dependency for testing."""
-    async with TestSessionLocal() as session:
-        try:
-            yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise
-        finally:
-            await session.close()
-
-
-# Override the dependency
-app.dependency_overrides[get_db] = override_get_db
-
-
-@pytest_asyncio.fixture(scope="function")
-async def test_db():
-    """Create test database tables before each test and drop after."""
-    async with test_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    
-    yield
-    
-    async with test_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
+def answer_llm():
+    def responder(messages, model, i):
+        system = messages[0]["content"] if messages[0]["role"] == "system" else ""
+        if "You plan research steps" in system:
+            return json.dumps([{"tool": "LOOKUP", "inputs": {"query": "total revenue 2024"}}])
+        if "You answer questions" in system:
+            from tests.integration.test_pipeline import _sources
+            sources = _sources(messages[-1]["content"])
+            sid = next(k for k, v in sources.items() if "142.6" in v)
+            return f"Total revenue was $142.6 million in 2024 [{sid}]."
+        return "[]"
+    return FakeLLM(responder=responder)
 
 
 @pytest_asyncio.fixture
-async def client(test_db):
-    """Create test client."""
-    # Skip lifespan to avoid initialization issues in tests
-    app_for_test = FastAPI(
-        title="FinDoc Intelligence API",
-        description="Financial Q&A system with RAG and Planner-Executor-Critic agent pipeline",
-        version="1.0.0",
-    )
-    
-    # Copy routes from main app
-    app_for_test.router = app.router
-    
-    # Add CORS middleware to match main app
-    app_for_test.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-    
-    # Override dependency
-    app_for_test.dependency_overrides[get_db] = override_get_db
-    
-    transport = ASGITransport(app=app_for_test)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        yield ac
+async def client(session_factory, retriever, fake_embedder):
+    async def override_db():
+        async with session_factory() as s:
+            yield s
+
+    tasks = []
+
+    def schedule(document_id, data, filename, _factory):
+        tasks.append(asyncio.create_task(
+            ingest_document(document_id, data, filename, session_factory, embedder=fake_embedder)))
+
+    main.app.dependency_overrides[get_db] = override_db
+    with patch.object(main, "SessionLocal", session_factory), \
+         patch.object(main, "hybrid_retriever", retriever), \
+         patch.object(main, "llm_router", answer_llm()), \
+         patch.object(main, "schedule_ingestion", schedule):
+        async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as ac:
+            ac.ingestion_tasks = tasks
+            yield ac
+    main.app.dependency_overrides.clear()
 
 
-@pytest_asyncio.fixture
-async def sample_data(test_db):
-    """Create sample data for testing."""
-    async with TestSessionLocal() as db:
-        # Create document
-        document = await crud.create_document(
-            db=db,
-            company="Apple",
-            filing_type="10-K",
-            fiscal_year=2023,
-            filing_date=datetime(2023, 11, 3),
-            source_url="https://example.com/aapl-10k-2023",
-            metadata_json={"test": True}
-        )
-        
-        # Create chunks
-        chunk1 = await crud.create_chunk(
-            db=db,
-            document_id=document.id,
-            chunk_text="Apple's total revenue for FY2023 was $383.285 billion.",
-            chunk_index=0,
-            section_label="Item 7. MD&A",
-            page_number=1
-        )
-        
-        chunk2 = await crud.create_chunk(
-            db=db,
-            document_id=document.id,
-            chunk_text="Net income for FY2023 was $96.995 billion.",
-            chunk_index=1,
-            section_label="Item 7. MD&A",
-            page_number=1
-        )
-        
-        # Create query
-        session_id = str(uuid.uuid4())
-        query = await crud.create_query(
-            db=db,
-            session_id=session_id,
-            query_text="What was Apple's revenue in FY2023?",
-            model_used="gemini"
-        )
-        
-        # Create response
-        response = await crud.create_response(
-            db=db,
-            query_id=query.id,
-            response_text="Apple's total revenue for FY2023 was $383.285 billion.",
-            model_used="gemini",
-            confidence_score=0.95,
-            latency_ms=1500,
-            refusal_flag=False,
-            refusal_reason=None,
-            repair_count=0
-        )
-        
-        # Create citation
-        citation = await crud.create_citation(
-            db=db,
-            response_id=response.id,
-            chunk_id=chunk1.id,
-            relevance_score=0.95
-        )
-        
-        # Create log
-        log = await crud.create_log(
-            db=db,
-            session_id=session_id,
-            query_id=query.id,
-            log_json={
-                "session_id": session_id,
-                "query_text": query.query_text,
-                "model_used": "gemini",
-                "plan": [{"tool": "LOOKUP", "inputs": {"entity": "Apple", "attribute": "revenue"}}],
-                "tool_results": [{"tool": "LOOKUP", "status": "success"}],
-                "chunk_ids": [chunk1.id],
-                "refusal_decision": False,
-                "critic_verdict": "approved",
-                "repair_count": 0,
-                "total_latency_ms": 1500
-            }
-        )
-        
-        await db.commit()
-        
-        return {
-            "session_id": session_id,
-            "document_id": document.id,
-            "chunk1_id": chunk1.id,
-            "chunk2_id": chunk2.id,
-            "query_id": query.id,
-            "response_id": response.id,
-            "citation_id": citation.id,
-            "log_id": log.id
-        }
+async def create_company(client, name="Acme Robotics", ticker="acme"):
+    r = await client.post("/companies", json={"name": name, "ticker": ticker})
+    assert r.status_code == 201, r.text
+    return r.json()
 
 
-# ============================================================================
-# Test Root Endpoint
-# ============================================================================
-
-@pytest.mark.asyncio
-async def test_root_endpoint(client):
-    """Test root endpoint returns API information."""
-    response = await client.get("/")
-    
-    assert response.status_code == 200
-    data = response.json()
-    assert data["name"] == "FinDoc Intelligence API"
-    assert data["version"] == "1.0.0"
-    assert "docs" in data
-    assert "health" in data
-
-
-# ============================================================================
-# Test Health Endpoint
-# ============================================================================
-
-@pytest.mark.asyncio
-async def test_health_endpoint(client, test_db):
-    """Test health endpoint returns system status."""
-    response = await client.get("/health")
-    
-    assert response.status_code == 200
-    data = response.json()
-    
-    # Check required fields
-    assert "status" in data
-    assert "db" in data
-    assert "chroma" in data
-    assert "bm25" in data
-    
-    # Database should be connected in tests
-    assert data["db"] == "connected"
-    assert data["status"] in ["ok", "degraded"]
-
-
-# ============================================================================
-# Test Query Endpoint
-# ============================================================================
-
-@pytest.mark.asyncio
-async def test_query_endpoint_validation(client, test_db):
-    """Test query endpoint validates request."""
-    # Test missing required fields
-    response = await client.post("/query", json={})
-    assert response.status_code == 422
-    
-    # Test invalid model
-    response = await client.post("/query", json={
-        "session_id": str(uuid.uuid4()),
-        "query_text": "What is Apple's revenue?",
-        "models": ["invalid_model"]
-    })
-    assert response.status_code == 422
-    assert "Invalid models" in response.json()["detail"]
-    
-    # Test query text too short
-    response = await client.post("/query", json={
-        "session_id": str(uuid.uuid4()),
-        "query_text": "Hi",
-        "models": ["gemini"]
-    })
-    assert response.status_code == 422
+async def upload(client, company_id, content=SAMPLE_FILING.encode(), filename="acme-s1.txt", **form):
+    r = await client.post(f"/companies/{company_id}/documents",
+                          files={"file": (filename, content, "text/plain")}, data={"doc_type": "S-1", **form})
+    return r
 
 
 @pytest.mark.asyncio
-async def test_query_endpoint_success(client, sample_data):
-    """Test query endpoint processes valid request."""
-    # Note: This test will fail without a working agent pipeline
-    # For now, we test that the endpoint accepts the request
-    response = await client.post("/query", json={
-        "session_id": sample_data["session_id"],
-        "query_text": "What was Apple's revenue in FY2023?",
-        "models": ["gemini"],
-        "company": "Apple"
-    })
-    
-    # Expect either success or service unavailable (if retriever not initialized)
-    assert response.status_code in [200, 503]
-    
-    if response.status_code == 200:
-        data = response.json()
-        assert "results" in data
-        assert len(data["results"]) == 1
-        assert data["results"][0]["model"] == "gemini"
+async def test_company_crud(client):
+    company = await create_company(client)
+    assert company["ticker"] == "ACME"
+    assert (await client.post("/companies", json={"name": "acme robotics"})).status_code == 409
+    listed = (await client.get("/companies")).json()
+    assert [c["name"] for c in listed] == ["Acme Robotics"]
+    assert (await client.delete(f"/companies/{company['id']}")).status_code == 204
+    assert (await client.get(f"/companies/{company['id']}")).status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_query_endpoint_multiple_models(client, sample_data):
-    """Test query endpoint handles multiple models sequentially."""
-    response = await client.post("/query", json={
-        "session_id": sample_data["session_id"],
-        "query_text": "What was Apple's revenue in FY2023?",
-        "models": ["gemini", "llama"],
-        "company": "Apple"
-    })
-    
-    # Expect either success or service unavailable
-    assert response.status_code in [200, 503]
-    
-    if response.status_code == 200:
-        data = response.json()
-        assert "results" in data
-        assert len(data["results"]) == 2
-        model_names = [r["model"] for r in data["results"]]
-        assert "gemini" in model_names
-        assert "llama" in model_names
+async def test_upload_process_and_query(client):
+    company = await create_company(client)
+    r = await upload(client, company["id"], title="Acme S-1")
+    assert r.status_code == 202, r.text
+    doc = r.json()
+    assert doc["status"] == "queued" and doc["title"] == "Acme S-1"
 
+    await asyncio.gather(*client.ingestion_tasks)
+    doc = (await client.get(f"/documents/{doc['id']}")).json()
+    assert doc["status"] == "ready" and doc["chunk_count"] > 0
+    assert (await client.get(f"/companies/{company['id']}")).json()["ready_document_count"] == 1
 
-# ============================================================================
-# Test History Endpoint
-# ============================================================================
+    r = await client.post("/query", json={"session_id": "abc", "company_id": company["id"],
+                                          "query_text": "What was total revenue in 2024?"})
+    assert r.status_code == 200, r.text
+    result = r.json()["results"][0]
+    assert result["model"] == "fast"
+    assert "142.6" in result["response_text"]
+    cit = result["citations"][0]
+    assert cit["document_title"] == "Acme S-1" and "142.6" in cit["chunk_text"] and cit["source_id"].startswith("S")
 
-@pytest.mark.asyncio
-async def test_history_endpoint_empty_session(client, test_db):
-    """Test history endpoint returns empty list for new session."""
-    session_id = str(uuid.uuid4())
-    response = await client.get(f"/history?session_id={session_id}")
-    
-    assert response.status_code == 200
-    data = response.json()
-    assert data["session_id"] == session_id
-    assert data["turns"] == []
+    history = (await client.get("/history", params={"session_id": "abc"})).json()
+    assert len(history["turns"]) == 1
 
 
 @pytest.mark.asyncio
-async def test_history_endpoint_with_data(client, sample_data):
-    """Test history endpoint returns session history."""
-    response = await client.get(f"/history?session_id={sample_data['session_id']}")
-    
-    assert response.status_code == 200
-    data = response.json()
-    
-    assert data["session_id"] == sample_data["session_id"]
-    assert len(data["turns"]) == 1
-    
-    turn = data["turns"][0]
-    assert turn["query_id"] == sample_data["query_id"]
-    assert turn["query_text"] == "What was Apple's revenue in FY2023?"
-    assert turn["model_used"] == "gemini"
-    assert turn["confidence_score"] == 0.95
-    assert turn["refusal_flag"] is False
-    assert turn["repair_count"] == 0
+async def test_upload_validation(client):
+    company = await create_company(client)
+    assert (await upload(client, company["id"], filename="deck.pptx")).status_code == 415
+    assert (await upload(client, company["id"], content=b"")).status_code == 422
+    assert (await upload(client, company["id"], doc_type="bogus")).status_code == 422
+    assert (await upload(client, 999)).status_code == 404
+    assert (await upload(client, company["id"])).status_code == 202
+    assert (await upload(client, company["id"])).status_code == 409  # same bytes again
+    await asyncio.gather(*client.ingestion_tasks)
 
 
 @pytest.mark.asyncio
-async def test_history_endpoint_missing_session_id(client, test_db):
-    """Test history endpoint requires session_id parameter."""
-    response = await client.get("/history")
-    assert response.status_code == 422
-
-
-# ============================================================================
-# Test Logs Endpoint
-# ============================================================================
-
-@pytest.mark.asyncio
-async def test_logs_endpoint_no_filters(client, sample_data):
-    """Test logs endpoint returns all logs without filters."""
-    response = await client.get("/logs")
-    
-    assert response.status_code == 200
-    data = response.json()
-    
-    assert "logs" in data
-    assert len(data["logs"]) >= 1
-    
-    # Check log structure
-    log = data["logs"][0]
-    assert "log_id" in log
-    assert "session_id" in log
-    assert "query_id" in log
-    assert "timestamp" in log
-    assert "log_json" in log
+async def test_query_requires_processed_documents_and_valid_models(client):
+    company = await create_company(client)
+    body = {"session_id": "s", "company_id": company["id"], "query_text": "What is revenue?"}
+    r = await client.post("/query", json=body)
+    assert r.status_code == 409 and "no processed documents" in r.json()["detail"]
+    r = await client.post("/query", json={**body, "models": ["local"]})  # ollama disabled in tests
+    assert r.status_code == 422
+    assert (await client.post("/query", json={**body, "company_id": 999})).status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_logs_endpoint_filter_by_session(client, sample_data):
-    """Test logs endpoint filters by session_id."""
-    response = await client.get(f"/logs?session_id={sample_data['session_id']}")
-    
-    assert response.status_code == 200
-    data = response.json()
-    
-    assert "logs" in data
-    assert len(data["logs"]) >= 1
-    
-    # All logs should have the same session_id
-    for log in data["logs"]:
-        assert log["session_id"] == sample_data["session_id"]
+async def test_refusal_through_api(client):
+    company = await create_company(client)
+    await upload(client, company["id"])
+    await asyncio.gather(*client.ingestion_tasks)
+    r = await client.post("/query", json={"session_id": "s", "company_id": company["id"],
+                                          "query_text": "Should I put all of my savings into Acme?"})
+    result = r.json()["results"][0]
+    assert result["refusal_flag"] is True and result["refusal_reason"] == "personal_financial_advice"
 
 
 @pytest.mark.asyncio
-async def test_logs_endpoint_filter_by_query(client, sample_data):
-    """Test logs endpoint filters by query_id."""
-    response = await client.get(f"/logs?query_id={sample_data['query_id']}")
-    
-    assert response.status_code == 200
-    data = response.json()
-    
-    assert "logs" in data
-    assert len(data["logs"]) >= 1
-    
-    # All logs should have the same query_id
-    for log in data["logs"]:
-        assert log["query_id"] == sample_data["query_id"]
+async def test_sentiment_refresh_and_read(client):
+    from app.services.news import RawArticle
+
+    company = await create_company(client)
+    articles = [
+        RawArticle(url="https://n/1", title="Acme beats estimates as revenue surges", provider="gdelt"),
+        RawArticle(url="https://n/2", title="Acme hit with lawsuit over patents", provider="gdelt"),
+    ]
+    with patch("app.services.news.collect_articles", AsyncMock(return_value=articles)):
+        r = await client.post(f"/companies/{company['id']}/news/refresh")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["new"] == 2
+    assert body["sentiment"]["article_count"] == 2
+    labels = {a["title"]: a["sentiment_label"] for a in body["sentiment"]["articles"]}
+    assert labels["Acme hit with lawsuit over patents"] == "negative"
+
+    with patch("app.services.news.collect_articles", AsyncMock(return_value=articles)):
+        again = (await client.post(f"/companies/{company['id']}/news/refresh")).json()
+    assert again["new"] == 0  # de-duplicated by URL
+
+    snap = (await client.get(f"/companies/{company['id']}/sentiment")).json()
+    assert snap["refreshed_at"] is not None and len(snap["articles"]) == 2
 
 
 @pytest.mark.asyncio
-async def test_logs_endpoint_limit(client, sample_data):
-    """Test logs endpoint respects limit parameter."""
-    # Create multiple log entries
-    async with TestSessionLocal() as db:
-        for i in range(5):
-            await crud.create_log(
-                db=db,
-                session_id=sample_data["session_id"],
-                query_id=sample_data["query_id"],
-                log_json={"test": i}
-            )
-        await db.commit()
-    
-    # Request with limit
-    response = await client.get("/logs?limit=3")
-    
-    assert response.status_code == 200
-    data = response.json()
-    
-    assert len(data["logs"]) <= 3
-
-
-# ============================================================================
-# Test Evaluate Endpoint
-# ============================================================================
-
-@pytest.mark.asyncio
-async def test_evaluate_endpoint(client, test_db):
-    """Test evaluate endpoint triggers evaluation framework."""
-    response = await client.post("/evaluate")
-    
-    # Expect either success or service unavailable (if evaluation framework not available)
-    assert response.status_code in [200, 503]
-    
-    if response.status_code == 200:
-        data = response.json()
-        assert "metrics" in data
-        assert "timestamp" in data
-        
-        # Should have metrics for all 3 models
-        assert len(data["metrics"]) == 3
-        
-        for metric in data["metrics"]:
-            assert "model" in metric
-            assert "faithfulness" in metric
-            assert "answer_relevancy" in metric
-            assert "test_cases_run" in metric
-            assert metric["model"] in ["llama", "gemma", "gemini"]
-
-
-# ============================================================================
-# Test Error Handling
-# ============================================================================
-
-@pytest.mark.asyncio
-async def test_database_error_handling(client, test_db):
-    """Test API handles database errors gracefully."""
-    global test_engine
-    
-    # Close the test engine to simulate database failure
-    await test_engine.dispose()
-    
-    # Try to access an endpoint that requires database
-    response = await client.get(f"/history?session_id={str(uuid.uuid4())}")
-    
-    # Should return 503 Service Unavailable
-    assert response.status_code == 503
-    
-    # Recreate engine for cleanup
-    test_engine = create_async_engine(
-        TEST_DATABASE_URL,
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+async def test_news_fetch_failure_returns_502(client):
+    company = await create_company(client)
+    with patch("app.services.news.collect_articles", AsyncMock(side_effect=RuntimeError("Could not fetch news: gdelt down"))):
+        r = await client.post(f"/companies/{company['id']}/news/refresh")
+    assert r.status_code == 502 and "gdelt down" in r.json()["detail"]
 
 
 @pytest.mark.asyncio
-async def test_validation_error_handling(client, test_db):
-    """Test API returns 422 for validation errors."""
-    # Send invalid request
-    response = await client.post("/query", json={
-        "session_id": "",  # Empty session_id
-        "query_text": "test",
-        "models": ["gemini"]
-    })
-    
-    assert response.status_code == 422
-
-
-# ============================================================================
-# Test CORS Middleware
-# ============================================================================
-
-@pytest.mark.asyncio
-async def test_cors_headers(client, test_db):
-    """Test CORS middleware adds appropriate headers."""
-    response = await client.options(
-        "/health",
-        headers={
-            "Origin": "http://localhost:3000",
-            "Access-Control-Request-Method": "GET"
-        }
-    )
-    
-    # CORS headers should be present
-    assert "access-control-allow-origin" in response.headers
-
-
-# ============================================================================
-# Test OpenAPI Documentation
-# ============================================================================
-
-@pytest.mark.asyncio
-async def test_openapi_docs_available(client):
-    """Test OpenAPI documentation is accessible."""
-    response = await client.get("/docs")
-    assert response.status_code == 200
-    
-    response = await client.get("/openapi.json")
-    assert response.status_code == 200
-    
-    data = response.json()
-    assert "openapi" in data
-    assert "info" in data
-    assert data["info"]["title"] == "FinDoc Intelligence API"
+async def test_models_and_health(client):
+    models = (await client.get("/models")).json()
+    by_id = {m["id"]: m for m in models["models"]}
+    assert models["default"] == "fast"
+    assert by_id["fast"]["available"] and not by_id["local"]["available"]
+    health = (await client.get("/health")).json()
+    assert health["db"] == "connected" and health["models_available"] == ["fast", "smart"]

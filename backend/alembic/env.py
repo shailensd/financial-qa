@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.database import Base
-from app.models import Document, Chunk, Query, Response, Citation, MemorySummary, Log
+import app.models  # noqa: F401  (registers all tables on Base.metadata)
 from app.config import settings
 
 # this is the Alembic Config object, which provides

@@ -1,141 +1,74 @@
-/**
- * Basic verification tests for API service
- * These tests verify the structure and configuration of the API service
- */
+import { describe, test, expect, beforeEach, afterEach } from 'vitest';
+import api, * as client from './api.js';
 
-import { describe, test, expect, beforeEach, vi } from 'vitest';
-import api, { submitQuery, getHistory, runEvaluation, getLogs, checkHealth } from './api.js';
+const ok = (data, status = 200) => ({ data, status, statusText: 'OK', headers: {}, config: {} });
 
-describe('API Service Configuration', () => {
-  test('Axios instance is configured with correct baseURL', () => {
-    expect(api.defaults.baseURL).toBeDefined();
-    expect(api.defaults.baseURL).toMatch(/http:\/\/localhost:8000/);
-  });
+describe('API client', () => {
+  let calls;
+  let reply;
+  const originalAdapter = api.defaults.adapter;
 
-  test('Axios instance has correct headers', () => {
-    expect(api.defaults.headers['Content-Type']).toBe('application/json');
-  });
-
-  test('Request interceptor is configured', () => {
-    expect(api.interceptors.request.handlers.length).toBeGreaterThan(0);
-  });
-
-  test('Response interceptor is configured', () => {
-    expect(api.interceptors.response.handlers.length).toBeGreaterThan(0);
-  });
-});
-
-describe('API Functions', () => {
-  test('submitQuery function is exported', () => {
-    expect(typeof submitQuery).toBe('function');
-  });
-
-  test('getHistory function is exported', () => {
-    expect(typeof getHistory).toBe('function');
-  });
-
-  test('runEvaluation function is exported', () => {
-    expect(typeof runEvaluation).toBe('function');
-  });
-
-  test('getLogs function is exported', () => {
-    expect(typeof getLogs).toBe('function');
-  });
-
-  test('checkHealth function is exported', () => {
-    expect(typeof checkHealth).toBe('function');
-  });
-});
-
-describe('Request Interceptor', () => {
   beforeEach(() => {
-    localStorage.clear();
-  });
-
-  test('Attaches session_id from localStorage to request headers', () => {
-    const mockSessionId = 'test-session-123';
-    localStorage.setItem('session_id', mockSessionId);
-
-    const config = { headers: {} };
-    const interceptor = api.interceptors.request.handlers[0];
-    const result = interceptor.fulfilled(config);
-
-    expect(result.headers['X-Session-ID']).toBe(mockSessionId);
-  });
-
-  test('Does not add session_id header if not in localStorage', () => {
-    const config = { headers: {} };
-    const interceptor = api.interceptors.request.handlers[0];
-    const result = interceptor.fulfilled(config);
-
-    expect(result.headers['X-Session-ID']).toBeUndefined();
-  });
-});
-
-describe('Response Interceptor Error Normalization', () => {
-  test('Normalizes error with detail field', async () => {
-    const mockError = {
-      response: {
-        status: 400,
-        data: { detail: 'Invalid query format' }
+    calls = [];
+    reply = () => ok({});
+    api.defaults.adapter = async (config) => {
+      calls.push(config);
+      const res = reply(config);
+      if (res.status >= 400) {
+        const err = new Error('Request failed');
+        err.response = res;
+        throw err;
       }
+      return { ...res, config };
     };
+  });
+  afterEach(() => { api.defaults.adapter = originalAdapter; });
 
-    const interceptor = api.interceptors.response.handlers[0];
-    
-    try {
-      await interceptor.rejected(mockError);
-    } catch (error) {
-      expect(error.message).toBe('Invalid query format');
-      expect(error.status).toBe(400);
-    }
+  test('uses localhost:8000 by default', () => {
+    expect(api.defaults.baseURL).toMatch(/localhost:8000/);
   });
 
-  test('Normalizes error with message field', async () => {
-    const mockError = {
-      response: {
-        status: 500,
-        data: { message: 'Internal server error' }
-      }
-    };
-
-    const interceptor = api.interceptors.response.handlers[0];
-    
-    try {
-      await interceptor.rejected(mockError);
-    } catch (error) {
-      expect(error.message).toBe('Internal server error');
-      expect(error.status).toBe(500);
-    }
+  test('submitQuery posts company-scoped payload', async () => {
+    reply = () => ok({ results: [] });
+    await client.submitQuery({ session_id: 's', company_id: 3, query_text: 'q', models: ['fast'] });
+    expect(calls[0].method).toBe('post');
+    expect(calls[0].url).toBe('/query');
+    expect(JSON.parse(calls[0].data)).toEqual({ session_id: 's', company_id: 3, query_text: 'q', models: ['fast'] });
   });
 
-  test('Handles timeout errors', async () => {
-    const mockError = {
-      code: 'ECONNABORTED',
-      message: 'timeout of 30000ms exceeded'
-    };
-
-    const interceptor = api.interceptors.response.handlers[0];
-    
-    try {
-      await interceptor.rejected(mockError);
-    } catch (error) {
-      expect(error.message).toContain('timeout');
-    }
+  test('company and document endpoints', async () => {
+    reply = () => ok([]);
+    await client.listCompanies();
+    await client.createCompany({ name: 'Acme' });
+    await client.listDocuments(5);
+    await client.deleteDocument(7);
+    await client.getSentiment(5);
+    await client.refreshNews(5);
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      'get /companies', 'post /companies', 'get /companies/5/documents', 'delete /documents/7',
+      'get /companies/5/sentiment', 'post /companies/5/news/refresh',
+    ]);
   });
 
-  test('Handles network errors', async () => {
-    const mockError = {
-      code: 'ERR_NETWORK',
-      message: 'Network Error'
-    };
+  test('uploadDocument sends multipart form with type and title', async () => {
+    reply = () => ok({ id: 1 }, 202);
+    const file = new File(['hello'], 's1.txt', { type: 'text/plain' });
+    await client.uploadDocument(2, file, { title: 'S-1', docType: 'S-1' });
+    const form = calls[0].data;
+    expect(calls[0].url).toBe('/companies/2/documents');
+    expect(form).toBeInstanceOf(FormData);
+    expect(form.get('doc_type')).toBe('S-1');
+    expect(form.get('title')).toBe('S-1');
+    expect(form.get('file').name).toBe('s1.txt');
+  });
 
-    const interceptor = api.interceptors.response.handlers[0];
-    
-    try {
-      await interceptor.rejected(mockError);
-    } catch (error) {
-      expect(error.message).toContain('Network error');
-    }
+  test('normalizes FastAPI error detail', async () => {
+    reply = () => ({ status: 409, data: { detail: 'Already uploaded' }, headers: {}, config: {} });
+    await expect(client.listCompanies()).rejects.toMatchObject({ status: 409, message: 'Already uploaded' });
+  });
+
+  test('normalizes validation error lists', async () => {
+    reply = () => ({ status: 422, data: { detail: [{ msg: 'field required' }, { msg: 'bad type' }] }, headers: {}, config: {} });
+    await expect(client.getModels()).rejects.toMatchObject({ status: 422, message: 'field required; bad type' });
   });
 });

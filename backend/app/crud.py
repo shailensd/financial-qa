@@ -7,11 +7,12 @@ foreign key relationships.
 
 from typing import List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc
+from sqlalchemy import case, desc, func, select, update
 from sqlalchemy.orm import joinedload
-from datetime import datetime
 
 from app.models import (
+    Company,
+    NewsArticle,
     Document,
     Chunk,
     Query,
@@ -23,45 +24,127 @@ from app.models import (
 
 
 # ============================================================================
+# Company Operations
+# ============================================================================
+
+async def create_company(
+    db: AsyncSession,
+    name: str,
+    ticker: Optional[str] = None,
+    description: Optional[str] = None,
+    owner_id: Optional[str] = None,
+) -> Company:
+    company = Company(
+        name=name.strip(),
+        ticker=(ticker or "").strip().upper() or None,
+        description=description,
+        owner_id=owner_id,
+    )
+    db.add(company)
+    await db.flush()
+    await db.refresh(company)
+    return company
+
+
+async def get_company(db: AsyncSession, company_id: int) -> Optional[Company]:
+    return await db.get(Company, company_id)
+
+
+async def get_company_by_name(db: AsyncSession, name: str, owner_id: Optional[str] = None) -> Optional[Company]:
+    stmt = select(Company).where(func.lower(Company.name) == name.strip().lower())
+    stmt = stmt.where(Company.owner_id.is_(None) if owner_id is None else Company.owner_id == owner_id)
+    return (await db.execute(stmt)).scalars().first()
+
+
+async def list_companies(db: AsyncSession, owner_id: Optional[str] = None) -> List[tuple]:
+    """Companies with document counts: list of (Company, total_docs, ready_docs)."""
+    ready = func.sum(case((Document.status == "ready", 1), else_=0))
+    stmt = (
+        select(Company, func.count(Document.id), func.coalesce(ready, 0))
+        .outerjoin(Document, Document.company_id == Company.id)
+        .group_by(Company.id)
+        .order_by(Company.name)
+    )
+    stmt = stmt.where(Company.owner_id.is_(None) if owner_id is None else Company.owner_id == owner_id)
+    return [tuple(row) for row in (await db.execute(stmt)).all()]
+
+
+async def delete_company(db: AsyncSession, company: Company) -> None:
+    await db.delete(company)
+    await db.flush()
+
+
+# ============================================================================
 # Document Operations
 # ============================================================================
 
 async def create_document(
     db: AsyncSession,
-    company: str,
-    filing_type: str,
-    fiscal_year: int,
-    filing_date: datetime,
-    source_url: str,
+    company_id: int,
+    title: str,
+    filename: str,
+    sha256: str,
+    size_bytes: int,
+    doc_type: str = "other",
+    content_type: Optional[str] = None,
     metadata_json: Optional[dict] = None,
 ) -> Document:
-    """
-    Create a new document record.
-    
-    Args:
-        db: Database session
-        company: Company name
-        filing_type: Type of filing (10-K, 10-Q)
-        fiscal_year: Fiscal year
-        filing_date: Date of filing
-        source_url: URL to source document
-        metadata_json: Optional additional metadata
-    
-    Returns:
-        Created Document instance
-    """
     document = Document(
-        company=company,
-        filing_type=filing_type,
-        fiscal_year=fiscal_year,
-        filing_date=filing_date,
-        source_url=source_url,
+        company_id=company_id,
+        title=title,
+        doc_type=doc_type,
+        filename=filename,
+        content_type=content_type,
+        sha256=sha256,
+        size_bytes=size_bytes,
+        status="queued",
+        progress=0.0,
+        chunk_count=0,
         metadata_json=metadata_json or {},
     )
     db.add(document)
     await db.flush()
     await db.refresh(document)
     return document
+
+
+async def get_document(db: AsyncSession, document_id: int) -> Optional[Document]:
+    return await db.get(Document, document_id)
+
+
+async def get_document_by_hash(db: AsyncSession, company_id: int, sha256: str) -> Optional[Document]:
+    stmt = select(Document).where(Document.company_id == company_id, Document.sha256 == sha256)
+    return (await db.execute(stmt)).scalars().first()
+
+
+async def list_documents(db: AsyncSession, company_id: int) -> List[Document]:
+    stmt = select(Document).where(Document.company_id == company_id).order_by(desc(Document.created_at), desc(Document.id))
+    return list((await db.execute(stmt)).scalars().all())
+
+
+async def update_document_status(
+    db: AsyncSession,
+    document_id: int,
+    *,
+    status: Optional[str] = None,
+    progress: Optional[float] = None,
+    error: Optional[str] = None,
+    page_count: Optional[int] = None,
+    chunk_count: Optional[int] = None,
+) -> None:
+    values = {
+        k: v for k, v in {
+            "status": status, "progress": progress, "error": error,
+            "page_count": page_count, "chunk_count": chunk_count,
+        }.items() if v is not None
+    }
+    if values:
+        await db.execute(update(Document).where(Document.id == document_id).values(**values))
+
+
+async def delete_document(db: AsyncSession, document: Document) -> None:
+    await db.delete(document)
+    await db.flush()
 
 
 # ============================================================================
@@ -71,36 +154,63 @@ async def create_document(
 async def create_chunk(
     db: AsyncSession,
     document_id: int,
+    company_id: int,
     chunk_text: str,
     chunk_index: int,
     section_label: Optional[str] = None,
     page_number: Optional[int] = None,
+    embedding: Optional[List[float]] = None,
 ) -> Chunk:
-    """
-    Create a new chunk record.
-    
-    Args:
-        db: Database session
-        document_id: Foreign key to documents table
-        chunk_text: Text content of the chunk
-        chunk_index: Position of chunk within document
-        section_label: Optional section label (e.g., "Item 7. MD&A")
-        page_number: Optional page number
-    
-    Returns:
-        Created Chunk instance with document relationship loaded
-    """
     chunk = Chunk(
         document_id=document_id,
+        company_id=company_id,
         chunk_text=chunk_text,
         chunk_index=chunk_index,
         section_label=section_label,
         page_number=page_number,
+        embedding=embedding,
     )
     db.add(chunk)
     await db.flush()
-    await db.refresh(chunk, ["document"])
     return chunk
+
+
+async def add_chunks(db: AsyncSession, chunks: List[Chunk]) -> None:
+    db.add_all(chunks)
+    await db.flush()
+
+
+async def get_chunks_by_ids(db: AsyncSession, chunk_ids: List[int]) -> List[Chunk]:
+    if not chunk_ids:
+        return []
+    stmt = select(Chunk).options(joinedload(Chunk.document)).where(Chunk.id.in_(chunk_ids))
+    return list((await db.execute(stmt)).unique().scalars().all())
+
+
+# ============================================================================
+# News Operations
+# ============================================================================
+
+async def upsert_news_article(db: AsyncSession, company_id: int, **fields) -> tuple[NewsArticle, bool]:
+    """Insert an article unless (company_id, url) exists. Returns (article, created)."""
+    stmt = select(NewsArticle).where(NewsArticle.company_id == company_id, NewsArticle.url == fields["url"])
+    existing = (await db.execute(stmt)).scalars().first()
+    if existing:
+        return existing, False
+    article = NewsArticle(company_id=company_id, **fields)
+    db.add(article)
+    await db.flush()
+    return article, True
+
+
+async def list_news(db: AsyncSession, company_id: int, limit: int = 50) -> List[NewsArticle]:
+    stmt = (
+        select(NewsArticle)
+        .where(NewsArticle.company_id == company_id)
+        .order_by(desc(NewsArticle.published_at), desc(NewsArticle.id))
+        .limit(limit)
+    )
+    return list((await db.execute(stmt)).scalars().all())
 
 
 # ============================================================================
@@ -112,6 +222,7 @@ async def create_query(
     session_id: str,
     query_text: str,
     model_used: str,
+    company_id: Optional[int] = None,
 ) -> Query:
     """
     Create a new query record.
@@ -129,6 +240,7 @@ async def create_query(
         session_id=session_id,
         query_text=query_text,
         model_used=model_used,
+        company_id=company_id,
     )
     db.add(query)
     await db.flush()
@@ -406,156 +518,10 @@ async def get_logs(
     return list(result.unique().scalars().all())
 
 
-# ============================================================================
-# Evaluation Operations
-# ============================================================================
-
-async def create_evaluation_result(
-    db: AsyncSession,
-    test_case_id: str,
-    model_used: str,
-    query_text: str,
-    response_text: str,
-    faithfulness: float,
-    answer_relevancy: float,
-    refusal_flag: bool,
-    expected_refusal: bool,
-    latency_ms: int,
-) -> "EvaluationResult":
-    """
-    Create a new evaluation result record.
-    
-    Args:
-        db: Database session
-        test_case_id: Test case identifier
-        model_used: Model used for evaluation
-        query_text: Query text
-        response_text: Generated response text
-        faithfulness: Ragas faithfulness score
-        answer_relevancy: Ragas answer relevancy score
-        refusal_flag: Whether the query was refused
-        expected_refusal: Whether refusal was expected
-        latency_ms: Response latency in milliseconds
-    
-    Returns:
-        Created EvaluationResult instance
-    """
-    from app.models import EvaluationResult
-    
-    refusal_correct = (refusal_flag == expected_refusal)
-    
-    result = EvaluationResult(
-        test_case_id=test_case_id,
-        model_used=model_used,
-        query_text=query_text,
-        response_text=response_text,
-        faithfulness=faithfulness,
-        answer_relevancy=answer_relevancy,
-        refusal_flag=refusal_flag,
-        expected_refusal=expected_refusal,
-        refusal_correct=refusal_correct,
-        latency_ms=latency_ms,
+async def count_raw_turns(db: AsyncSession, session_id: str) -> int:
+    """Number of single-turn memory entries written for a session."""
+    stmt = select(func.count(MemorySummary.id)).where(
+        MemorySummary.session_id == session_id,
+        MemorySummary.turn_range_start == MemorySummary.turn_range_end,
     )
-    db.add(result)
-    await db.flush()
-    await db.refresh(result)
-    return result
-
-
-async def create_evaluation_aggregate(
-    db: AsyncSession,
-    model_used: str,
-    mean_faithfulness: float,
-    mean_answer_relevancy: float,
-    test_cases_count: int,
-    refusal_accuracy: float,
-) -> "EvaluationAggregate":
-    """
-    Create a new evaluation aggregate record.
-    
-    Args:
-        db: Database session
-        model_used: Model used for evaluation
-        mean_faithfulness: Mean faithfulness score across all test cases
-        mean_answer_relevancy: Mean answer relevancy score across all test cases
-        test_cases_count: Number of test cases evaluated
-        refusal_accuracy: Accuracy of refusal decisions (0.0-1.0)
-    
-    Returns:
-        Created EvaluationAggregate instance
-    """
-    from app.models import EvaluationAggregate
-    
-    aggregate = EvaluationAggregate(
-        model_used=model_used,
-        mean_faithfulness=mean_faithfulness,
-        mean_answer_relevancy=mean_answer_relevancy,
-        test_cases_count=test_cases_count,
-        refusal_accuracy=refusal_accuracy,
-    )
-    db.add(aggregate)
-    await db.flush()
-    await db.refresh(aggregate)
-    return aggregate
-
-
-async def get_evaluation_results(
-    db: AsyncSession,
-    model_used: Optional[str] = None,
-    test_case_id: Optional[str] = None,
-    limit: int = 100,
-) -> List["EvaluationResult"]:
-    """
-    Retrieve evaluation results with optional filtering.
-    
-    Args:
-        db: Database session
-        model_used: Optional model filter
-        test_case_id: Optional test case filter
-        limit: Maximum number of results to retrieve
-    
-    Returns:
-        List of EvaluationResult instances ordered by created_at descending
-    """
-    from app.models import EvaluationResult
-    
-    stmt = select(EvaluationResult)
-    
-    if model_used:
-        stmt = stmt.where(EvaluationResult.model_used == model_used)
-    if test_case_id:
-        stmt = stmt.where(EvaluationResult.test_case_id == test_case_id)
-    
-    stmt = stmt.order_by(desc(EvaluationResult.created_at)).limit(limit)
-    
-    result = await db.execute(stmt)
-    return list(result.scalars().all())
-
-
-async def get_evaluation_aggregates(
-    db: AsyncSession,
-    model_used: Optional[str] = None,
-    limit: int = 10,
-) -> List["EvaluationAggregate"]:
-    """
-    Retrieve evaluation aggregates with optional filtering.
-    
-    Args:
-        db: Database session
-        model_used: Optional model filter
-        limit: Maximum number of aggregates to retrieve
-    
-    Returns:
-        List of EvaluationAggregate instances ordered by created_at descending
-    """
-    from app.models import EvaluationAggregate
-    
-    stmt = select(EvaluationAggregate)
-    
-    if model_used:
-        stmt = stmt.where(EvaluationAggregate.model_used == model_used)
-    
-    stmt = stmt.order_by(desc(EvaluationAggregate.created_at)).limit(limit)
-    
-    result = await db.execute(stmt)
-    return list(result.scalars().all())
+    return int((await db.execute(stmt)).scalar() or 0)

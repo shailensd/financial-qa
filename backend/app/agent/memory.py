@@ -139,6 +139,7 @@ class MemorySystem:
         db: AsyncSession,
         session_id: str,
         llm_router=None,
+        model: Optional[str] = None,
     ) -> None:
         """
         Compress session history every 5 turns using LLM.
@@ -205,10 +206,12 @@ Provide a 150-word summary:"""
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
         ]
-        compressed_summary = router.complete(
-            model="gemini",  # Use Gemini for summarization
-            messages=messages,
-        )
+        if model is None:
+            from app.config import settings
+            model = settings.resolved_default_model if settings else None
+        if model is None:
+            raise ValueError("No LLM model available for summarization")
+        compressed_summary = await router.acomplete(model=model, messages=messages)
         
         # Determine turn range for the compressed summary
         turn_range_start = turns_to_summarize[0].turn_range_start
@@ -228,7 +231,6 @@ Provide a 150-word summary:"""
         Extract key entities from query and response text.
         
         Entities include:
-        - Company names (capitalized words, common stock tickers)
         - Financial terms (revenue, profit, margin, etc.)
         - Time periods (FY2023, Q1, 2024, etc.)
         
@@ -241,11 +243,6 @@ Provide a 150-word summary:"""
         """
         combined_text = f"{query} {response}"
         entities = []
-        
-        # Extract company names (common patterns)
-        company_pattern = r'\b(?:Apple|Microsoft|Google|Amazon|Tesla|AAPL|MSFT|GOOGL|AMZN|TSLA)\b'
-        companies = re.findall(company_pattern, combined_text, re.IGNORECASE)
-        entities.extend(set(companies))
         
         # Extract financial terms
         financial_terms = [

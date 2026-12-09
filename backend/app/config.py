@@ -1,78 +1,132 @@
 """
 Configuration management for FinDoc Intelligence.
 
-This module provides centralized configuration using Pydantic BaseSettings,
-loading values from environment variables with sensible defaults.
+All settings come from environment variables (or a `.env` file). Only
+DATABASE_URL is strictly required; everything else has a working default.
+
+LLMs
+----
+Models are exposed to the app under short aliases (e.g. "llama", "gemini") and
+mapped to LiteLLM model strings, so any provider LiteLLM supports can be used:
+
+    LLM_MODELS="llama=groq/llama-3.3-70b-versatile,gemini=gemini/gemini-2.5-flash"
+
+A model is only offered to users when its provider is usable: its API key is set
+(GROQ_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, ...) or, for
+`ollama/...` models, ENABLE_OLLAMA=true. That way the same image works in a cloud
+deployment (API keys only) and on a laptop (local Ollama).
 """
 
-from pydantic_settings import BaseSettings
+from typing import Dict, List, Optional
+
 from pydantic import field_validator
-from typing import Optional
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+DEFAULT_LLM_MODELS = (
+    "llama=groq/llama-3.3-70b-versatile,"
+    "scout=groq/meta-llama/llama-4-scout-17b-16e-instruct,"
+    "gemini=gemini/gemini-2.5-flash,"
+    "gpt=openai/gpt-4o-mini,"
+    "claude=anthropic/claude-haiku-5-5,"
+    "local=ollama/llama3.1:8b"
+)
 
 
 class Settings(BaseSettings):
-    """
-    Application settings loaded from environment variables.
-    
-    Required fields (must be set via environment variables):
-    - database_url: PostgreSQL connection string
-    - gemini_api_key: Google AI Studio API key for Gemini 2.0 Flash
-    
-    Optional fields have defaults suitable for development.
-    """
-    
-    # Chunking configuration
-    chunk_size: int = 800
-    chunk_overlap: int = 200
-    
-    # Retrieval configuration
-    retrieval_top_k: int = 10
-    
-    # Agent configuration
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", case_sensitive=False, extra="ignore")
+
+    # --- Database ---------------------------------------------------------
+    database_url: str  # Required
+
+    # --- Documents ----------------------------------------------------------
+    chunk_size: int = 400            # words per chunk
+    chunk_overlap: int = 80          # overlapping words between chunks
+    max_upload_mb: int = 100
+    retrieval_top_k: int = 8
+
+    # --- Embeddings -------------------------------------------------------
+    # "local/<sentence-transformers model>" runs on CPU inside the API process.
+    # Anything else is passed to litellm.embedding (e.g. "gemini/text-embedding-004",
+    # "openai/text-embedding-3-small"); set EMBEDDING_DIM to match.
+    embedding_model: str = "local/all-MiniLM-L6-v2"
+    embedding_dim: int = 384
+
+    # --- LLMs ---------------------------------------------------------------
+    llm_models: str = DEFAULT_LLM_MODELS
+    default_model: Optional[str] = None   # alias; falls back to first available
+    enable_ollama: bool = False
+    ollama_base_url: str = "http://localhost:11434"
+    llm_timeout_seconds: int = 60
+
+    groq_api_key: Optional[str] = None
+    gemini_api_key: Optional[str] = None
+    openai_api_key: Optional[str] = None
+    anthropic_api_key: Optional[str] = None
+
+    # --- News & sentiment -------------------------------------------------
+    finnhub_api_key: Optional[str] = None
+    news_lookback_days: int = 30
+    news_max_articles: int = 25
+
+    # --- Agent ----------------------------------------------------------------
     max_repair_iterations: int = 2
     memory_summarization_interval: int = 5
     memory_summary_max_words: int = 150
-    
-    # Database configuration
-    database_url: str  # Required - no default
-    chroma_persist_dir: str = "./chroma_db"
-    
-    # LLM configuration
-    ollama_base_url: str = "http://localhost:11434"
-    gemini_api_key: str  # Required - no default
-    groq_api_key: Optional[str] = None  # Optional - for Groq-hosted open-source models
-    
-    # Evaluation configuration
-    few_shot_dedup_threshold: float = 0.85
-    
-    @field_validator('database_url', 'gemini_api_key')
+
+    # --- API ------------------------------------------------------------------
+    cors_origins: str = "http://localhost:5173"
+
+    @field_validator("database_url")
     @classmethod
-    def validate_required_fields(cls, v: str, info) -> str:
-        """
-        Validate that required fields are not empty.
-        
-        Raises:
-            ValueError: If the field is None, empty string, or whitespace-only
-        """
-        if not v or (isinstance(v, str) and not v.strip()):
-            raise ValueError(
-                f"{info.field_name} is required and must be set via environment variable. "
-                f"Please set {info.field_name.upper()} in your .env file or environment."
-            )
+    def _require_database_url(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("DATABASE_URL is required. Set it in your .env file or environment.")
         return v
-    
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
-        case_sensitive = False
+
+    # ------------------------------------------------------------------
+    @property
+    def model_registry(self) -> Dict[str, str]:
+        """Alias -> LiteLLM model string, in configured order."""
+        registry: Dict[str, str] = {}
+        for entry in self.llm_models.split(","):
+            if "=" not in entry:
+                continue
+            alias, model = (part.strip() for part in entry.split("=", 1))
+            if alias and model:
+                registry[alias] = model
+        return registry
+
+    def provider_available(self, litellm_model: str) -> bool:
+        provider = litellm_model.split("/", 1)[0]
+        if provider == "ollama":
+            return self.enable_ollama
+        key = {
+            "groq": self.groq_api_key,
+            "gemini": self.gemini_api_key,
+            "openai": self.openai_api_key,
+            "anthropic": self.anthropic_api_key,
+        }.get(provider)
+        # Unknown providers: assume LiteLLM picks up credentials from the environment.
+        return bool(key) if provider in {"groq", "gemini", "openai", "anthropic"} else True
+
+    @property
+    def available_models(self) -> List[str]:
+        return [alias for alias, model in self.model_registry.items() if self.provider_available(model)]
+
+    @property
+    def resolved_default_model(self) -> Optional[str]:
+        available = self.available_models
+        if self.default_model and self.default_model in available:
+            return self.default_model
+        return available[0] if available else None
+
+    @property
+    def cors_origin_list(self) -> List[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
 
-# Global settings instance - only instantiate when environment variables are properly set
-# In production, this will be instantiated after environment is configured
-# In tests, instantiate Settings() directly with proper environment setup
 try:
     settings = Settings()
-except Exception:
-    # Allow module import even if settings are not configured
-    # This is useful for testing and development
+except Exception:  # Allow importing modules (e.g. in tests) without a configured env
     settings = None  # type: ignore

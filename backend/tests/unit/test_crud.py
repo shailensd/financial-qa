@@ -57,62 +57,9 @@ async def test_db():
 # Document CRUD Tests
 # ============================================================================
 
-@pytest.mark.asyncio
-async def test_create_document(test_db):
-    """Test creating a document record."""
-    document = await crud.create_document(
-        db=test_db,
-        company="Apple Inc.",
-        filing_type="10-K",
-        fiscal_year=2023,
-        filing_date=date(2023, 11, 3),
-        source_url="https://sec.gov/example",
-        metadata_json={"pages": 120},
-    )
-    
-    assert document.id is not None
-    assert document.company == "Apple Inc."
-    assert document.filing_type == "10-K"
-    assert document.fiscal_year == 2023
-    assert document.metadata_json == {"pages": 120}
-    assert document.created_at is not None
-
-
 # ============================================================================
 # Chunk CRUD Tests
 # ============================================================================
-
-@pytest.mark.asyncio
-async def test_create_chunk(test_db):
-    """Test creating a chunk record with document relationship."""
-    # Create parent document first
-    document = await crud.create_document(
-        db=test_db,
-        company="Apple Inc.",
-        filing_type="10-K",
-        fiscal_year=2023,
-        filing_date=date(2023, 11, 3),
-        source_url="https://sec.gov/example",
-    )
-    
-    # Create chunk
-    chunk = await crud.create_chunk(
-        db=test_db,
-        document_id=document.id,
-        chunk_text="Apple's revenue for FY2023 was $383.3 billion.",
-        chunk_index=0,
-        section_label="Item 7. MD&A",
-        page_number=42,
-    )
-    
-    assert chunk.id is not None
-    assert chunk.document_id == document.id
-    assert chunk.chunk_text == "Apple's revenue for FY2023 was $383.3 billion."
-    assert chunk.section_label == "Item 7. MD&A"
-    assert chunk.page_number == 42
-    assert chunk.document is not None  # Verify relationship loaded
-    assert chunk.document.company == "Apple Inc."
-
 
 # ============================================================================
 # Query CRUD Tests
@@ -200,61 +147,6 @@ async def test_create_response_with_refusal(test_db):
 # ============================================================================
 # Citation CRUD Tests
 # ============================================================================
-
-@pytest.mark.asyncio
-async def test_create_citation(test_db):
-    """Test creating a citation with response and chunk relationships."""
-    # Create document
-    document = await crud.create_document(
-        db=test_db,
-        company="Apple Inc.",
-        filing_type="10-K",
-        fiscal_year=2023,
-        filing_date=date(2023, 11, 3),
-        source_url="https://sec.gov/example",
-    )
-    
-    # Create chunk
-    chunk = await crud.create_chunk(
-        db=test_db,
-        document_id=document.id,
-        chunk_text="Revenue: $383.3 billion",
-        chunk_index=0,
-    )
-    
-    # Create query and response
-    query = await crud.create_query(
-        db=test_db,
-        session_id="session-123",
-        query_text="What was Apple's revenue?",
-        model_used="gemini",
-    )
-    
-    response = await crud.create_response(
-        db=test_db,
-        query_id=query.id,
-        response_text="Apple's revenue was $383.3 billion.",
-        model_used="gemini",
-        confidence_score=0.95,
-        latency_ms=1500,
-    )
-    
-    # Create citation
-    citation = await crud.create_citation(
-        db=test_db,
-        response_id=response.id,
-        chunk_id=chunk.id,
-        relevance_score=0.98,
-    )
-    
-    assert citation.id is not None
-    assert citation.response_id == response.id
-    assert citation.chunk_id == chunk.id
-    assert citation.relevance_score == 0.98
-    assert citation.response is not None  # Verify relationship loaded
-    assert citation.chunk is not None  # Verify relationship loaded
-    assert citation.chunk.chunk_text == "Revenue: $383.3 billion"
-
 
 # ============================================================================
 # Memory CRUD Tests

@@ -36,8 +36,8 @@ function ConfidenceDot({ score }) {
  * - Recent conversation turns
  * - Memory summary
  */
-const SessionContext = ({ autoRefresh = false }) => {
-  const { sessionId, memorySummary, recentTurns, refresh, loading, error } = useSession();
+const SessionContext = ({ autoRefresh = false, companyId = null }) => {
+  const { sessionId, memorySummary, recentTurns, refresh, loading, error } = useSession(companyId);
 
   useEffect(() => {
     if (autoRefresh && sessionId) refresh();
@@ -203,7 +203,8 @@ const SessionContext = ({ autoRefresh = false }) => {
 };
 
 SessionContext.propTypes = {
-  autoRefresh: PropTypes.bool,
+  autoRefresh: PropTypes.oneOfType([PropTypes.bool, PropTypes.number]),
+  companyId: PropTypes.number,
 };
 
 export default SessionContext;

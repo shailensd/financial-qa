@@ -112,8 +112,14 @@ const useQuery = () => {
     }
   }, []);
 
+  const clear = useCallback(() => {
+    setResults([]);
+    setError(null);
+  }, []);
+
   return {
     submit,
+    clear,
     loading,
     error,
     results,
