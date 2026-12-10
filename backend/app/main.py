@@ -29,6 +29,7 @@ from app.ml.hybrid_retrieval import HybridRetriever
 from app.ml.llm_router import LLMRouter
 from app.models import Company, Document
 from app.services import news as news_service
+from app.services import quotes as quote_service
 from app.services.ingestion import fail_interrupted_ingestions, schedule_ingestion
 
 
@@ -225,6 +226,19 @@ class LogEntry(BaseModel):
 
 class LogsResponse(BaseModel):
     logs: List[LogEntry]
+
+
+class QuoteOut(BaseModel):
+    symbol: str
+    price: float
+    change: Optional[float]
+    change_percent: Optional[float]
+    open: Optional[float]
+    high: Optional[float]
+    low: Optional[float]
+    previous_close: Optional[float]
+    as_of: Optional[datetime]       # time of the last trade
+    source: str
 
 
 class SavedAnswerCreate(BaseModel):
@@ -444,6 +458,19 @@ async def refresh_news(company_id: int, model: Optional[str] = Query(None), db: 
 # ============================================================================
 # Query
 # ============================================================================
+
+@app.get("/companies/{company_id}/quote", response_model=QuoteOut, tags=["News"])
+async def get_quote(company_id: int, db: AsyncSession = Depends(get_db)):
+    """Latest stock price for the company's ticker (Finnhub; fetched on request, cached ~30 s)."""
+    company = await _require_company(db, company_id)
+    if not company.ticker:
+        raise HTTPException(status_code=404, detail=f"{company.name} has no ticker, so there is no stock price.")
+    try:
+        quote = await quote_service.get_quote(company.ticker)
+    except quote_service.QuoteError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    return QuoteOut(**quote.to_dict())
+
 
 @app.post("/query", response_model=QueryResponse, tags=["Query"])
 async def query_endpoint(request: QueryRequest, db: AsyncSession = Depends(get_db)):

@@ -77,6 +77,10 @@ export const uploadDocument = async (companyId, file, { title, docType = 'other'
 export const getSentiment = async (companyId) => (await api.get(`/companies/${companyId}/sentiment`)).data;
 export const refreshNews = async (companyId) => (await api.post(`/companies/${companyId}/news/refresh`)).data;
 
+/* ── Stock price ───────────────────────────────────────────────── */
+
+export const getQuote = async (companyId) => (await api.get(`/companies/${companyId}/quote`)).data;
+
 /* ── Saved answers ─────────────────────────────────────────────── */
 
 export const listSavedAnswers = async (companyId) => (await api.get(`/companies/${companyId}/saved`)).data;

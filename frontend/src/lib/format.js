@@ -63,3 +63,16 @@ export function groundingBadge(score) {
   if (score >= 0.5) return 'badge badge-yellow';
   return 'badge badge-red';
 }
+
+const priceFmt = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const plainFmt = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+/** $1,234.56 */
+export const formatPrice = (n) => (n == null ? '—' : priceFmt.format(n));
+
+/** Signed change with a true minus sign: +1.45 / −0.25; `pct` adds a % sign. */
+export function formatChange(n, pct = false) {
+  if (n == null) return '—';
+  const s = plainFmt.format(Math.abs(n)) + (pct ? '%' : '');
+  return n > 0 ? `+${s}` : n < 0 ? `−${s}` : s;
+}

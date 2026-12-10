@@ -21,7 +21,13 @@ const RESULT = {
   agent_trace: { plan: [{ tool: 'LOOKUP', inputs: { query: 'revenue' } }], tool_results: [], critic_verdict: 'approved' },
 };
 
+const QUOTE = {
+  symbol: 'ACME', price: 1234.5, change: -2.25, change_percent: -0.18, open: 1236, high: 1240.1, low: 1230,
+  previous_close: 1236.75, as_of: '2026-12-09T21:00:00Z', source: 'finnhub',
+};
+
 beforeEach(() => {
+  vi.clearAllMocks();
   localStorage.clear();
   vi.mocked(api.getModels).mockResolvedValue({ routing: { answer: ['fast'] }, models: [{ id: 'fast', provider: 'groq', model: 'groq/x', available: true }] });
   vi.mocked(api.listCompanies).mockResolvedValue([COMPANY]);
@@ -34,6 +40,7 @@ beforeEach(() => {
     id: 77, company_id: companyId, created_at: new Date().toISOString(), ...body,
   }));
   vi.mocked(api.deleteSavedAnswer).mockResolvedValue({});
+  vi.mocked(api.getQuote).mockResolvedValue(QUOTE);
 });
 
 async function askQuestion(text = 'How fast is revenue growing?') {
@@ -199,5 +206,44 @@ describe('Dialogs', () => {
     expect(document.activeElement).toBe(ticker);
     expect(ticker).toHaveValue('ABC');
     expect(name).toHaveValue('');
+  });
+});
+
+describe('Stock price', () => {
+  it('shows the price, day change and range, and refreshes on demand', async () => {
+    render(<App />);
+    const tag = await screen.findByLabelText('ACME stock price');
+    expect(tag).toHaveTextContent('$1,234.50');
+    expect(tag).toHaveTextContent('−2.25 (−0.18%)');
+    expect(tag).toHaveTextContent('$1,230.00–$1,240.10');
+    expect(within(tag).getByText(/−2.25/).closest('.price-change')).toHaveClass('tone-negative');
+    expect(api.getQuote).toHaveBeenCalledWith(1);
+
+    vi.mocked(api.getQuote).mockResolvedValueOnce({ ...QUOTE, price: 1240, change: 3.25, change_percent: 0.26 });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh stock price' }));
+    await waitFor(() => expect(tag).toHaveTextContent('$1,240.00'));
+    expect(tag).toHaveTextContent('+3.25 (+0.26%)');
+  });
+
+  it('does not ask for a price when the company has no ticker', async () => {
+    vi.mocked(api.listCompanies).mockResolvedValue([{ ...COMPANY, ticker: null }]);
+    render(<App />);
+    await screen.findByRole('heading', { name: 'Acme Robotics' });
+    expect(api.getQuote).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText(/stock price/)).not.toBeInTheDocument();
+  });
+
+  it('explains when no price key is configured', async () => {
+    vi.mocked(api.getQuote).mockRejectedValue({ status: 503, message: 'need key' });
+    render(<App />);
+    expect(await screen.findByText('Add FINNHUB_API_KEY to show the stock price.')).toBeInTheDocument();
+  });
+
+  it('shows the provider error with a retry for other failures', async () => {
+    vi.mocked(api.getQuote).mockRejectedValueOnce({ status: 404, message: "No price found for ticker 'ACME'." });
+    render(<App />);
+    expect(await screen.findByText(/No price found for ticker/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry loading the stock price' }));
+    expect(await screen.findByLabelText('ACME stock price')).toHaveTextContent('$1,234.50');
   });
 });
