@@ -1,6 +1,7 @@
 # FinDoc Intelligence: Postgres (pgvector) + API + web UI.
-#   cp .env.example .env   # add at least one LLM API key
+#   Put your keys in backend/.env (see .env.example), then:
 #   docker compose up --build
+# A ./.env next to this file is also read and overrides backend/.env.
 # UI: http://localhost:8080   API: http://localhost:8000/docs
 services:
   db:
@@ -22,6 +23,8 @@ services:
   backend:
     build: ./backend
     env_file:
+      - path: backend/.env      # same file as local dev; its DATABASE_URL is overridden below
+        required: false
       - path: .env
         required: false
     environment:
