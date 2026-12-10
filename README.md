@@ -1,18 +1,21 @@
 # FinDoc Intelligence
 
-Research a company from **its own documents** and **the news**. Upload an IPO prospectus (S-1/F-1), annual reports, 10-Ks or anything else you have, then ask questions. Every answer cites the exact passages it relies on, and a sentiment panel tracks recent news coverage.
+Research a company from **its own documents** and **the news**. Upload an IPO prospectus (S-1/F-1), annual reports, 10-Ks or anything else you have, then ask questions. Every answer cites the exact passages it relies on, a sentiment panel tracks recent news coverage, and the company header shows its latest stock price.
 
 - **Bring your own documents.** Upload PDF, HTML or text files of up to 100 MB each, such as 300-page S-1s. They are parsed, split by filing section (Risk Factors, Use of Proceeds, MD&A…), embedded and indexed in the background, with live progress in the UI.
 - **Grounded answers.** A Planner → Executor → Critic agent looks up passages, compares companies and does arithmetic. The critic then checks every number against the sources before an answer goes out. Citations are clickable `[S1]` chips that open the passage, with its page and section.
 - **News sentiment.** Finnhub company news (when the company has a ticker and a key is set), otherwise Google News or GDELT (no key needed). Each headline is scored by the configured LLM, with a keyword fallback. The aggregate is recency-weighted and shown alongside daily sentiment, key themes and the articles themselves.
 - **Research, not advice.** "Should I invest in X?" gets a balanced bull/bear brief that draws on the filings and the news, plus a disclaimer. Personal allocation requests ("put my savings in…") and price predictions are declined.
-- **The right model for each step, with automatic failover.** There's no model picker. Planning, news scoring and summaries go to a fast model; calculations and answers go to a stronger one. If a model is rate limited, retired or down, the next model in that step's chain takes over, and a rate-limited model sits out a cooldown. Each answer shows which model wrote it. Providers: Groq, Gemini, OpenAI and Anthropic via LiteLLM (each used only when its key is set), plus opt-in Ollama for local use.
+- **Saved answers.** Save any answer to keep it with its sources. Saved answers are stored in Postgres per company and listed beside the Research tab; each one opens in full, with working citation chips, even after the cited document is deleted.
+- **Stock price.** For companies with a ticker, the header shows the latest US trade price, day change and range from Finnhub. It loads with the page, refreshes on demand and every minute while the tab is visible.
+- **The right model for each step, with automatic failover.** There's no model picker. Planning, news scoring and summaries go to a fast model; calculations and answers go to a stronger one. If a model is rate limited, retired or down, the next model in that step's chain takes over, and a rate-limited model sits out a cooldown. "How it was answered" under each answer shows which model handled each step. Providers: Groq, Gemini, OpenAI and Anthropic via LiteLLM (each used only when its key is set), plus opt-in Ollama for local use.
+- **A UI built for research.** Light and dark themes (following the OS, with a toggle), a summary strip per company (documents, indexed passages, sentiment, articles), confirmation dialogs for anything destructive, keyboard navigation and a mobile layout.
 
 ## Stack
 
 | Layer | Technology |
 |---|---|
-| Frontend | React 19 + Vite, served by Nginx in Docker |
+| Frontend | React 19 + Vite, served by Nginx in Docker; plain CSS with a small token-based design system (light/dark) |
 | API | FastAPI, SQLAlchemy (async), Alembic |
 | Storage | PostgreSQL 16 + **pgvector** (HNSW cosine index) + Postgres full-text search (GIN) |
 | Retrieval | Hybrid: dense (pgvector) + keyword (tsvector), fused with Reciprocal Rank Fusion, scoped per company |
@@ -20,6 +23,7 @@ Research a company from **its own documents** and **the news**. Upload an IPO pr
 | LLMs | LiteLLM alias registry: Groq, Gemini, OpenAI, Anthropic, Ollama |
 | Embeddings | `all-MiniLM-L6-v2` locally by default, or any LiteLLM embedding model |
 | News | Finnhub (with a key), then Google News RSS and GDELT (no key) |
+| Prices | Finnhub `/quote` (free plan), cached ~30 s per symbol |
 
 ## Quick start (Docker)
 
@@ -27,7 +31,7 @@ Research a company from **its own documents** and **the news**. Upload an IPO pr
 cp .env.example backend/.env
 ```
 
-Edit `backend/.env` and set at least one of `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. `FINNHUB_API_KEY` is optional: without it, news comes from Google News and GDELT. Compose reads this same file and swaps in its own `DATABASE_URL`. Then start everything:
+Edit `backend/.env` and set at least one of `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. `FINNHUB_API_KEY` is optional: without it, news comes from Google News and GDELT, and no stock price is shown. A free key from finnhub.io covers both. Compose reads this same file and swaps in its own `DATABASE_URL`. Then start everything:
 
 ```bash
 docker compose up --build
@@ -87,7 +91,7 @@ Everything is set by environment variables; see [.env.example](.env.example). Th
 | `FAST_MODELS` | `qwen,gemini,gpt-oss` | Fallback chain for planning, news scoring/summaries, memory |
 | `SMART_MODELS` | `gpt-oss,gemini,qwen` | Fallback chain for calculations, answers, research briefs |
 | `ENABLE_OLLAMA` | `false` | Enables `ollama/...` models |
-| `FINNHUB_API_KEY` | none | Better company news for tickers; Google News / GDELT are used without it |
+| `FINNHUB_API_KEY` | none | Company news and stock prices for tickers. Without it, news uses Google News / GDELT and prices are hidden |
 | `EMBEDDING_MODEL` / `EMBEDDING_DIM` | `local/all-MiniLM-L6-v2` / 384 | The dimension is fixed by the migration |
 | `MAX_UPLOAD_MB` | 100 | Upload size limit |
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated |
@@ -110,6 +114,8 @@ question ─► RefusalGuard ─► Planner ─► Executor ─► Critic ─┬
 - **CALCULATE** asks the model for an arithmetic expression over figures in the retrieved passages and evaluates it with a safe AST evaluator. Nothing from a document is ever passed to `eval`.
 - **The Critic** checks that every number in the answer appears in a source (allowing for units and rounding) and that every citation exists. It sends the answer back for repair at most twice.
 - **Memory**: each company has its own conversation session. Every few turns the earlier conversation is summarized so follow-up questions keep their context.
+- **Saved answers** are stored as self-contained snapshots: the answer, the cited passage text, the trace and the models used. They don't depend on the original query, citation or chunk rows, which are removed when a document is deleted. Deleting a company deletes its saved answers.
+- **Stock prices** come from Finnhub's free `/quote` endpoint: the latest US trade, typically from one exchange rather than the consolidated tape, fetched on request (not streamed). Each symbol is cached for about 30 seconds to stay under the free limit of 60 requests a minute. Nothing is stored.
 
 ## API
 
@@ -123,6 +129,9 @@ question ─► RefusalGuard ─► Planner ─► Executor ─► Critic ─┬
 | `GET` / `DELETE` | `/documents/{id}` | Status and progress, or delete |
 | `GET` | `/companies/{id}/sentiment` | Stored news, scores and aggregate |
 | `POST` | `/companies/{id}/news/refresh` | Fetch and score new articles |
+| `GET` | `/companies/{id}/quote` | Latest stock price for the company's ticker (404 without a ticker or for an unknown one, 503 without `FINNHUB_API_KEY`) |
+| `GET` / `POST` | `/companies/{id}/saved` | List saved answers (newest first), or save one: `{question, answer, asked_at?}`, where `answer` is a `/query` result |
+| `DELETE` | `/saved/{id}` | Remove a saved answer |
 | `POST` | `/query` | `{session_id, company_id, query_text, model?}`; `model` only forces an alias first, for debugging |
 | `GET` | `/history`, `/logs` | Session history and pipeline logs |
 
@@ -149,15 +158,19 @@ backend/
     config.py               settings, model registry
     models.py, crud.py      SQLAlchemy models and data access
     ml/                     document_processor, embeddings, hybrid_retrieval, llm_router
-    services/               ingestion (background), news (fetch, score, aggregate)
+    services/               ingestion (background), news (fetch, score, aggregate), quotes (stock prices)
     agent/                  pipeline (guard/planner/executor/critic), tools, memory, prompts
-  alembic/                  migrations (pgvector + full-text indexes)
+  alembic/                  migrations: 001 baseline (pgvector + full-text indexes), 002 saved answers
   tests/                    unit + integration
 frontend/
   src/
-    App.jsx                 company workspace: Ask / Documents / News tabs
-    components/             CompanySidebar, DocumentsPanel, SentimentPanel, QueryInput, AnswerText, CitationList, AgentTrace, SessionContext
-    hooks/                  useCompanies, useDocuments, useSentiment, useModels, useQuery, useSession
+    App.jsx                 app shell and company workspace: Research / Documents / News tabs
+    index.css, App.css      design tokens (light/dark) and layout
+    components/             AnswerCard, AnswerText, CitationList, AgentTrace, QueryInput, SavedAnswers, PriceTag,
+                            CompanySidebar, DocumentsPanel, SentimentPanel, Feedback (dialogs, toasts), ErrorBoundary, Icons
+    hooks/                  useCompanies, useDocuments, useSentiment, useSavedAnswers, useQuote, useModels, useQuery,
+                            useSession, useTheme
+    lib/format.js           number, price, date and sentiment formatting
     services/api.js         API client
 docker-compose.yml          pgvector Postgres + backend + frontend
 ```
@@ -168,3 +181,4 @@ docker-compose.yml          pgvector Postgres + backend + frontend
 - Ingestion runs inside the API process. Run one worker, or move ingestion to a job queue before scaling out.
 - Scanned (image-only) PDFs have no text layer, and OCR isn't included.
 - Sentiment is an automated reading of headlines, not investment advice.
+- Stock prices on Finnhub's free plan cover US tickers and aren't the official consolidated quote. They're for context, not trading.
