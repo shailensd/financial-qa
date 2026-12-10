@@ -233,3 +233,29 @@ async def test_saved_answers_validation_and_scoping(client):
     await create_company(client)
     new_acme = next(c["id"] for c in (await client.get("/companies")).json() if c["name"] == "Acme Robotics")
     assert (await client.get(f"/companies/{new_acme}/saved")).json() == []
+
+
+@pytest.mark.asyncio
+async def test_quote_endpoint(client):
+    from datetime import datetime, timezone
+    from app.services import quotes
+
+    acme = (await create_company(client))["id"]
+    no_ticker = (await create_company(client, name="Private Co", ticker=None))["id"]
+
+    quote = quotes.Quote(symbol="ACME", price=12.5, change=-0.25, change_percent=-1.96, open=12.8,
+                         high=12.9, low=12.4, previous_close=12.75,
+                         as_of=datetime(2026, 12, 9, 21, 0, tzinfo=timezone.utc))
+    with patch.object(quotes, "get_quote", AsyncMock(return_value=quote)) as get:
+        r = await client.get(f"/companies/{acme}/quote")
+    assert r.status_code == 200, r.text
+    assert r.json()["price"] == 12.5 and r.json()["change_percent"] == -1.96 and r.json()["source"] == "finnhub"
+    get.assert_awaited_once_with("ACME")
+
+    r = await client.get(f"/companies/{no_ticker}/quote")
+    assert r.status_code == 404 and "no ticker" in r.json()["detail"]
+    assert (await client.get("/companies/9999/quote")).status_code == 404
+
+    with patch.object(quotes, "get_quote", AsyncMock(side_effect=quotes.QuoteError("need key", 503))):
+        r = await client.get(f"/companies/{acme}/quote")
+    assert r.status_code == 503 and r.json()["detail"] == "need key"

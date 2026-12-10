@@ -8,6 +8,7 @@ import { FeedbackProvider, useConfirm, useToast } from './components/Feedback';
 import {
   IconAlert, IconBuilding, IconChat, IconDoc, IconLogo, IconMenu, IconMoon, IconNews, IconSun, IconTrash,
 } from './components/Icons';
+import PriceTag from './components/PriceTag';
 import QueryInput from './components/QueryInput';
 import SentimentPanel from './components/SentimentPanel';
 import SavedAnswers from './components/SavedAnswers';
@@ -15,6 +16,7 @@ import useCompanies from './hooks/useCompanies';
 import useDocuments from './hooks/useDocuments';
 import useModels from './hooks/useModels';
 import useQuery from './hooks/useQuery';
+import useQuote from './hooks/useQuote';
 import useSavedAnswers from './hooks/useSavedAnswers';
 import useSentiment from './hooks/useSentiment';
 import useSession from './hooks/useSession';
@@ -185,6 +187,7 @@ function CompanyWorkspace({ company, onCompanyChanged, onDelete, noModels }) {
   const docs = useDocuments(company.id, onCompanyChanged);
   const sentiment = useSentiment(company.id);
   const saved = useSavedAnswers(company.id);
+  const quote = useQuote(company.id, Boolean(company.ticker));
   const [savedKeys, setSavedKeys] = useState({}); // thread answer key -> saved answer id
   const toast = useToast();
   const confirm = useConfirm();
@@ -235,6 +238,15 @@ function CompanyWorkspace({ company, onCompanyChanged, onDelete, noModels }) {
           <p className="page-subtitle">Research workspace · added {formatRelative(company.created_at)}</p>
         </div>
         <div className="page-actions">
+          {company.ticker && (
+            <PriceTag
+              quote={quote.data}
+              error={quote.error}
+              loading={quote.loading}
+              refreshing={quote.refreshing}
+              onRefresh={quote.refresh}
+            />
+          )}
           <button type="button" className="btn btn-ghost" onClick={deleteCompany}>
             <IconTrash size={14} /> Delete company
           </button>
