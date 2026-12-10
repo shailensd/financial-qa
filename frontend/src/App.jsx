@@ -1,281 +1,440 @@
 import { useEffect, useState } from 'react';
 import './App.css';
-import AgentTrace from './components/AgentTrace';
-import AnswerText from './components/AnswerText';
-import CitationList from './components/CitationList';
+import AnswerCard from './components/AnswerCard';
 import CompanySidebar from './components/CompanySidebar';
 import DocumentsPanel from './components/DocumentsPanel';
+import ErrorBoundary from './components/ErrorBoundary';
+import { FeedbackProvider, useConfirm, useToast } from './components/Feedback';
+import {
+  IconAlert, IconBuilding, IconChat, IconDoc, IconLogo, IconMenu, IconMoon, IconNews, IconSun, IconTrash,
+} from './components/Icons';
 import QueryInput from './components/QueryInput';
 import SentimentPanel from './components/SentimentPanel';
-import SessionContext from './components/SessionContext';
+import SavedAnswers from './components/SavedAnswers';
 import useCompanies from './hooks/useCompanies';
 import useDocuments from './hooks/useDocuments';
 import useModels from './hooks/useModels';
 import useQuery from './hooks/useQuery';
+import useSavedAnswers from './hooks/useSavedAnswers';
 import useSentiment from './hooks/useSentiment';
 import useSession from './hooks/useSession';
+import useTheme from './hooks/useTheme';
+import { capitalize, formatNumber, formatRelative, formatScore, sentimentTone } from './lib/format';
 
-/* ── Helpers ─────────────────────────────────────────────────────── */
-function getConfidenceBadge(score) {
-  if (score >= 0.8) return 'badge badge-green';
-  if (score >= 0.5) return 'badge badge-yellow';
-  return 'badge badge-red';
-}
+/* ── KPI strip ───────────────────────────────────────────────────── */
+function Kpis({ documents, sentiment, loaded }) {
+  if (!loaded) {
+    return (
+      <section className="kpis" aria-label="Company overview" aria-busy="true">
+        {[0, 1, 2, 3].map((i) => <div key={i} className="skeleton" style={{ height: 92 }} />)}
+      </section>
+    );
+  }
+  const ready = documents.filter((d) => d.status === 'ready');
+  const pages = ready.reduce((n, d) => n + (d.page_count || 0), 0);
+  const passages = ready.reduce((n, d) => n + (d.chunk_count || 0), 0);
+  const hasNews = sentiment?.article_count > 0;
+  const tone = sentimentTone(sentiment?.label);
 
-function IconDoc({ size = 16 }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
-      stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z" />
-      <polyline points="14 2 14 8 20 8" />
-      <line x1="9" y1="13" x2="15" y2="13" />
-      <line x1="9" y1="17" x2="15" y2="17" />
-    </svg>
+    <section className="kpis" aria-label="Company overview">
+      <div className="kpi">
+        <div className="kpi-label">Documents</div>
+        <div className="kpi-value">{ready.length}<span className="kpi-sub">of {documents.length} ready</span></div>
+        <div className="kpi-sub">Searchable filings</div>
+      </div>
+      <div className="kpi">
+        <div className="kpi-label">Indexed</div>
+        <div className="kpi-value">{formatNumber(passages)}</div>
+        <div className="kpi-sub">passages from {formatNumber(pages)} pages</div>
+      </div>
+      <div className="kpi">
+        <div className="kpi-label">News sentiment</div>
+        <div className={`kpi-value tone-${hasNews ? tone : 'neutral'}`}>
+          {hasNews ? capitalize(sentiment.label) : '—'}
+          {hasNews && sentiment.score != null && <span className="kpi-sub num">{formatScore(sentiment.score)}</span>}
+        </div>
+        <div className="kpi-sub">{hasNews ? 'Recency-weighted, −1 to +1' : 'Not fetched yet'}</div>
+      </div>
+      <div className="kpi">
+        <div className="kpi-label">Articles</div>
+        <div className="kpi-value">{hasNews ? sentiment.article_count : '—'}</div>
+        <div className="kpi-sub">{sentiment?.refreshed_at ? `Updated ${formatRelative(sentiment.refreshed_at)}` : 'No news stored'}</div>
+      </div>
+    </section>
   );
 }
 
-function IconChevron({ open, size = 14 }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className={`chevron${open ? ' open' : ''}`}>
-      <path d="M6 9l6 6 6-6" />
-    </svg>
-  );
-}
+/* ── Research tab ────────────────────────────────────────────────── */
+function Research({ company, sessionId, query, saved, savedKeys, setSavedKeys, disabledReason, readyCount, docsLoaded, processing, goToDocuments }) {
+  const { submit, loading, error, history } = query;
+  const thread = [...history].reverse(); // newest first
+  const toast = useToast();
 
-/* ── Result Card ─────────────────────────────────────────────────── */
-function ResultCard({ result }) {
-  const [showCitations, setShowCitations] = useState(false);
-  const [showTrace, setShowTrace] = useState(false);
-  const [highlight, setHighlight] = useState(null);
+  const ask = (payload) => submit({ ...payload, company_id: company.id });
 
-  const hasCitations = result.citations?.length > 0;
-  const onCite = (sid) => {
-    if (!sid.startsWith('S')) return;
-    setShowCitations(true);
-    setHighlight(sid);
+  // An answer in this thread counts as saved while its saved copy still exists.
+  const savedIdFor = (key) => {
+    const id = savedKeys[key];
+    return id && saved.items.some((s) => s.id === id) ? id : null;
+  };
+
+  const toggleSave = async (key, entry, result) => {
+    const id = savedIdFor(key);
+    try {
+      if (id) {
+        await saved.remove(id);
+        toast.info('Removed from saved answers');
+      } else {
+        const s = await saved.save({ question: entry.query_text, answer: result, askedAt: entry.timestamp });
+        setSavedKeys((m) => ({ ...m, [key]: s.id }));
+        toast.success('Answer saved');
+      }
+    } catch (err) {
+      toast.error(err.message || 'Could not update saved answers');
+    }
   };
 
   return (
-    <div className="result-card animate-fade-in">
-      <div className="result-card-header">
-        <div className="model-name">
-          {result.mode === 'research' && <span className="badge badge-cyan">Research brief</span>}
-        </div>
-        {!result.refusal_flag && result.confidence_score != null && (
-          <span className={getConfidenceBadge(result.confidence_score)} title="How well the answer is grounded in its sources">
-            {(result.confidence_score * 100).toFixed(0)}% grounded
-          </span>
+    <div className="research">
+      <div className="research-main">
+        {sessionId && (
+          <QueryInput
+            onSubmit={ask}
+            loading={loading}
+            sessionId={sessionId}
+            companyName={company.name}
+            disabledReason={disabledReason}
+          />
+        )}
+
+        {error && (
+          <div className="alert" role="alert">
+            <IconAlert />
+            <div><strong>The question could not be answered.</strong> {error.message || 'An unexpected error occurred.'}</div>
+          </div>
+        )}
+
+        {loading && (
+          <div className="card answer" aria-live="polite" aria-busy="true">
+            <div className="thinking">
+              <span className="spinner" />
+              <span className="thinking-steps">Planning the research, searching {company.name}&apos;s documents and checking every figure…</span>
+            </div>
+            <div className="thinking-lines">
+              <div className="skeleton" style={{ width: '92%' }} />
+              <div className="skeleton" style={{ width: '86%' }} />
+              <div className="skeleton" style={{ width: '64%' }} />
+            </div>
+          </div>
+        )}
+
+        {thread.map((entry) => entry.results.map((r) => {
+          const key = `${entry.timestamp}-${r.model}`;
+          return (
+            <AnswerCard
+              key={key}
+              question={entry.query_text}
+              askedAt={entry.timestamp}
+              result={r}
+              saved={Boolean(savedIdFor(key))}
+              onToggleSave={() => toggleSave(key, entry, r)}
+            />
+          );
+        }))}
+
+        {!loading && thread.length === 0 && !error && docsLoaded && readyCount === 0 && (
+          <div className="empty-state">
+            <div className="empty-icon"><IconDoc size={22} /></div>
+            <h2>{processing ? 'Indexing your documents' : 'Add a document to start researching'}</h2>
+            <p>
+              {processing
+                ? 'Large filings take a minute or two to read and index. You can ask questions as soon as one is ready.'
+                : `Upload ${company.name}'s prospectus, annual report or other filings. Answers come only from those documents and cite every passage they use.`}
+            </p>
+            {!processing && <button type="button" className="btn btn-primary" onClick={goToDocuments}>Upload documents</button>}
+          </div>
         )}
       </div>
 
-      <div className="result-badges">
-        {result.refusal_flag && <span className="badge badge-orange">Declined</span>}
-        {result.repair_count > 0 && <span className="badge badge-orange">Self-corrected ×{result.repair_count}</span>}
-        {result.latency_ms != null && <span className="badge badge-gray">{(result.latency_ms / 1000).toFixed(1)}s</span>}
-      </div>
-
-      <div className="result-body">
-        <AnswerText text={result.response_text} onCite={onCite} />
-      </div>
-
-      {(hasCitations || result.agent_trace) && (
-        <div className="result-footer">
-          {hasCitations && (
-            <button className={`expand-btn${showCitations ? ' active' : ''}`} onClick={() => setShowCitations((v) => !v)}>
-              <IconDoc size={12} /> Sources ({result.citations.length}) <IconChevron open={showCitations} size={11} />
-            </button>
-          )}
-          {result.agent_trace && (
-            <button className={`expand-btn${showTrace ? ' active' : ''}`} onClick={() => setShowTrace((v) => !v)}>
-              How it was answered <IconChevron open={showTrace} size={11} />
-            </button>
-          )}
+      <aside className="research-side" aria-label="Research context">
+        <SavedAnswers items={saved.items} loading={saved.loading} error={saved.error} onRemove={saved.remove} />
+        <div className="card rail-card">
+          <div className="rail-title">How answers work</div>
+          <p className="rail-note">
+            Each question is planned, answered only from your documents and recent news, then checked: every figure must
+            match a cited passage. <span className="cite-chip">S1</span> marks a document passage,{' '}
+            <span className="cite-chip cite-N">N1</span> news and <span className="cite-chip cite-C">C1</span> a calculation.
+          </p>
         </div>
-      )}
-
-      {hasCitations && showCitations && (
-        <div style={{ borderTop: '1px solid var(--border)' }}>
-          <CitationList citations={result.citations} inline highlight={highlight} />
-        </div>
-      )}
-      {result.agent_trace && showTrace && (
-        <div style={{ borderTop: '1px solid var(--border)' }}>
-          <AgentTrace
-            agentTrace={{ ...result.agent_trace, repair_count: result.repair_count, models_used: result.models_used }}
-            inline
-          />
-        </div>
-      )}
+      </aside>
     </div>
   );
 }
 
 /* ── Company workspace ───────────────────────────────────────────── */
-function CompanyWorkspace({ company, onCompanyChanged, onAsked, noModels }) {
+const TABS = [
+  { id: 'ask', label: 'Research', icon: IconChat },
+  { id: 'documents', label: 'Documents', icon: IconDoc },
+  { id: 'news', label: 'News & sentiment', icon: IconNews },
+];
+
+function CompanyWorkspace({ company, onCompanyChanged, onDelete, noModels }) {
   const { sessionId } = useSession(company.id);
-  const { submit, clear, loading, error, results } = useQuery();
+  const query = useQuery();
   const docs = useDocuments(company.id, onCompanyChanged);
   const sentiment = useSentiment(company.id);
+  const saved = useSavedAnswers(company.id);
+  const [savedKeys, setSavedKeys] = useState({}); // thread answer key -> saved answer id
+  const toast = useToast();
+  const confirm = useConfirm();
   const [tab, setTab] = useState(company.ready_document_count > 0 ? 'ask' : 'documents');
-
-  useEffect(() => { clear(); }, [company.id, clear]);
 
   const readyCount = docs.documents.filter((d) => d.status === 'ready').length;
   const processing = docs.documents.some((d) => d.status === 'queued' || d.status === 'processing');
   let disabledReason = '';
   if (noModels) disabledReason = 'No LLM is configured: add an API key to backend/.env and restart the backend.';
+  else if (!docs.loaded) disabledReason = 'Loading documents…';
   else if (!readyCount) disabledReason = processing ? 'Documents are still processing…' : 'Upload a document first.';
 
-  const ask = async (payload) => {
-    await submit({ ...payload, company_id: company.id });
-    onAsked();
+  const deleteCompany = async () => {
+    const ok = await confirm({
+      title: `Delete ${company.name}?`,
+      message: 'This permanently removes the company with all its documents, news and question history. It cannot be undone.',
+      confirmLabel: 'Delete permanently',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await onDelete(company.id);
+      toast.success(`${company.name} deleted`);
+    } catch (err) {
+      toast.error(err.message || 'Could not delete the company');
+    }
+  };
+
+  const onTabKey = (e) => {
+    const i = TABS.findIndex((t) => t.id === tab);
+    let next = -1;
+    if (e.key === 'ArrowRight') next = (i + 1) % TABS.length;
+    if (e.key === 'ArrowLeft') next = (i + TABS.length - 1) % TABS.length;
+    if (next < 0) return;
+    e.preventDefault();
+    setTab(TABS[next].id);
+    document.getElementById(`tab-${TABS[next].id}`)?.focus();
   };
 
   return (
     <>
-      <div className="company-header">
+      <header className="page-header">
         <div>
-          <h1 className="company-title">{company.name}</h1>
-          <div className="panel-subtitle">
-            {company.ticker ? `${company.ticker} · ` : ''}{readyCount} document{readyCount === 1 ? '' : 's'} ready
-            {sentiment.data?.label ? ` · news sentiment ${sentiment.data.label}` : ''}
+          <div className="page-title-row">
+            <h1 className="page-title">{company.name}</h1>
+            {company.ticker && <span className="ticker-chip">{company.ticker}</span>}
           </div>
+          <p className="page-subtitle">Research workspace · added {formatRelative(company.created_at)}</p>
         </div>
-        <div className="tabs" role="tablist">
-          {[['ask', 'Ask'], ['documents', `Documents (${docs.documents.length})`], ['news', 'News & sentiment']].map(([id, label]) => (
-            <button key={id} role="tab" aria-selected={tab === id} className={`tab${tab === id ? ' active' : ''}`} onClick={() => setTab(id)}>
-              {label}
-            </button>
-          ))}
+        <div className="page-actions">
+          <button type="button" className="btn btn-ghost" onClick={deleteCompany}>
+            <IconTrash size={14} /> Delete company
+          </button>
         </div>
+      </header>
+
+      <Kpis documents={docs.documents} sentiment={sentiment.data} loaded={docs.loaded && !sentiment.loading} />
+
+      <div className="tabs" role="tablist" aria-label="Workspace sections" onKeyDown={onTabKey}>
+        {TABS.map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            id={`tab-${id}`}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            aria-controls={`panel-${id}`}
+            tabIndex={tab === id ? 0 : -1}
+            className="tab"
+            onClick={() => setTab(id)}
+          >
+            <Icon size={15} />
+            {label}
+            {id === 'documents' && <span className="tab-count">{docs.documents.length}</span>}
+          </button>
+        ))}
       </div>
 
-      {tab === 'ask' && (
-        <>
-          {sessionId && (
-            <QueryInput
-              onSubmit={ask}
-              loading={loading}
+      <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
+        <ErrorBoundary area="this section" key={tab}>
+          {tab === 'ask' && (
+            <Research
+              company={company}
               sessionId={sessionId}
-              companyName={company.name}
+              query={query}
+              saved={saved}
+              savedKeys={savedKeys}
+              setSavedKeys={setSavedKeys}
               disabledReason={disabledReason}
+              readyCount={readyCount}
+              docsLoaded={docs.loaded}
+              processing={processing}
+              goToDocuments={() => setTab('documents')}
             />
           )}
-          {error && <div className="error-banner"><span>{error.message || 'An unexpected error occurred'}</span></div>}
-          {loading && (
-            <div className="loading-card">
-              <div className="spinner" />
-              <p style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
-                Planning, searching the documents and checking the answer…
-              </p>
-            </div>
+          {tab === 'documents' && (
+            <DocumentsPanel
+              company={company}
+              documents={docs.documents}
+              uploads={docs.uploads}
+              onUpload={docs.upload}
+              onDelete={docs.remove}
+              error={docs.error}
+            />
           )}
-          {!loading && results.length > 0 && (
-            <div className="results-grid">
-              {results.map((r) => <ResultCard key={r.model} result={r} />)}
-            </div>
+          {tab === 'news' && (
+            <SentimentPanel
+              company={company}
+              data={sentiment.data}
+              loading={sentiment.loading}
+              refreshing={sentiment.refreshing}
+              error={sentiment.error}
+              onRefresh={async () => {
+                const result = await sentiment.refresh();
+                if (result) toast.success('News refreshed');
+                onCompanyChanged();
+              }}
+            />
           )}
-          {!loading && results.length === 0 && !error && readyCount === 0 && (
-            <div className="empty-state">
-              <p style={{ fontSize: 14, color: 'var(--text-secondary)' }}>
-                {processing ? 'Your documents are being processed. This takes a minute or two for large filings.' : 'No documents yet.'}
-              </p>
-              {!processing && <button className="submit-btn" onClick={() => setTab('documents')}>Upload documents</button>}
-            </div>
-          )}
-        </>
-      )}
-
-      {tab === 'documents' && (
-        <DocumentsPanel
-          company={company}
-          documents={docs.documents}
-          uploads={docs.uploads}
-          onUpload={docs.upload}
-          onDelete={docs.remove}
-          error={docs.error}
-        />
-      )}
-
-      {tab === 'news' && (
-        <SentimentPanel
-          company={company}
-          data={sentiment.data}
-          loading={sentiment.loading}
-          refreshing={sentiment.refreshing}
-          error={sentiment.error}
-          onRefresh={async () => { await sentiment.refresh(); onCompanyChanged(); }}
-        />
-      )}
+        </ErrorBoundary>
+      </div>
     </>
   );
 }
 
-/* ── App ─────────────────────────────────────────────────────────── */
-function App() {
+/* ── Welcome (no companies yet) ──────────────────────────────────── */
+function Welcome() {
+  return (
+    <div className="empty-state welcome">
+      <div className="empty-icon"><IconBuilding size={22} /></div>
+      <h2>Research a company from its own documents</h2>
+      <p>Grounded answers from the filings you upload, with every figure traced to its source, plus a read on recent news.</p>
+      <ol className="steps">
+        <li className="step"><span className="step-num">1</span><h3>Add a company</h3><p>Use “New company” in the sidebar. A ticker improves news coverage.</p></li>
+        <li className="step"><span className="step-num">2</span><h3>Upload filings</h3><p>S-1, 10-K, annual reports or decks: PDF, HTML or text.</p></li>
+        <li className="step"><span className="step-num">3</span><h3>Ask questions</h3><p>Cited answers, checked figures and news sentiment.</p></li>
+      </ol>
+    </div>
+  );
+}
+
+/* ── App shell ───────────────────────────────────────────────────── */
+function Shell() {
   const companies = useCompanies();
   const { loaded: modelsLoaded, available, error: modelsError } = useModels();
-  const [historyTick, setHistoryTick] = useState(0);
+  const { theme, toggle } = useTheme();
+  const [navOpen, setNavOpen] = useState(false);
+
+  const noModels = modelsLoaded && available.length === 0;
+  const loadError = companies.error || modelsError;
+
+  useEffect(() => {
+    if (!navOpen) return undefined;
+    // Escape closes the drawer, unless a dialog is open on top of it (the dialog handles that press).
+    const onKey = (e) => e.key === 'Escape' && !document.querySelector('[role="dialog"]') && setNavOpen(false);
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [navOpen]);
 
   return (
-    <div className="app-layout">
-      <header className="app-header">
-        <div className="header-logo">
-          <div className="logo-icon"><IconDoc size={16} /></div>
-          <div>
-            <div className="header-title">FinDoc Intelligence</div>
-            <div className="header-subtitle">Research companies from their own filings and the news</div>
-          </div>
-        </div>
-        <div className="header-spacer" />
+    <div className="app">
+      <a href="#main" className="skip-link">Skip to content</a>
+
+      <header className="topbar">
+        <button type="button" className="icon-btn topbar-menu" aria-label="Open companies" onClick={() => setNavOpen(true)}>
+          <IconMenu size={18} />
+        </button>
+        <a href="/" className="brand" aria-label="FinDoc Intelligence home">
+          <IconLogo size={28} />
+          <span>
+            <span className="brand-name">FinDoc Intelligence</span>
+            <span className="brand-tag"> · Company research</span>
+          </span>
+        </a>
+        <div className="topbar-spacer" />
+        {modelsLoaded && (
+          <span className="status-pill" title={noModels ? 'No LLM API key configured' : `Models: ${available.map((m) => m.id).join(', ')}`}>
+            <span className={`status-dot${noModels ? ' warn' : ''}`} />
+            <span className="status-text">
+              {noModels ? 'No model configured' : `${available.length} model${available.length === 1 ? '' : 's'} online`}
+            </span>
+          </span>
+        )}
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={toggle}
+          aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          title={theme === 'dark' ? 'Light theme' : 'Dark theme'}
+        >
+          {theme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
+        </button>
       </header>
 
-      <div className="app-body">
-        <aside className="sidebar">
+      <div className="shell">
+        {navOpen && <div className="sidebar-scrim" onClick={() => setNavOpen(false)} aria-hidden="true" />}
+        <aside className={`sidebar${navOpen ? ' open' : ''}`} aria-label="Companies">
           <CompanySidebar
             companies={companies.companies}
             selectedId={companies.selected?.id ?? null}
-            onSelect={companies.select}
+            onSelect={(id) => { companies.select(id); setNavOpen(false); }}
             onAdd={companies.add}
-            onDelete={companies.remove}
             loading={companies.loading}
           />
-          {companies.selected && (
-            <SessionContext key={companies.selected.id} companyId={companies.selected.id} autoRefresh={historyTick} />
-          )}
         </aside>
 
-        <main className="main-content">
-          {(companies.error || modelsError) && (
-            <div className="error-banner">
-              <span>{(companies.error || modelsError).message}</span>
-            </div>
-          )}
-          {companies.selected ? (
-            <CompanyWorkspace
-              key={companies.selected.id}
-              company={companies.selected}
-              onCompanyChanged={companies.refresh}
-              onAsked={() => setHistoryTick((t) => t + 1)}
-              noModels={modelsLoaded && available.length === 0}
-            />
-          ) : (
-            !companies.loading && (
-              <div className="empty-state">
-                <div className="empty-icon"><IconDoc size={28} /></div>
-                <p style={{ fontSize: 15, fontWeight: 600, color: 'var(--text-primary)' }}>Research a company from its own documents</p>
-                <p style={{ fontSize: 13, color: 'var(--text-muted)', maxWidth: 460 }}>
-                  Add a company in the sidebar, upload its IPO prospectus, annual reports or other filings,
-                  then ask questions. Every answer cites the passages it relies on, and recent news sentiment
-                  is one click away.
-                </p>
+        <main id="main" className="main" tabIndex={-1}>
+          <div className="main-inner">
+            {loadError && (
+              <div className="alert" role="alert">
+                <IconAlert />
+                <div>
+                  <strong>Can&apos;t reach the research service.</strong>{' '}
+                  {loadError.message} Check that the backend is running, then reload.
+                </div>
               </div>
-            )
-          )}
+            )}
+            {companies.loading && !companies.companies.length && (
+              <div aria-busy="true" aria-label="Loading">
+                <div className="skeleton" style={{ width: 260, height: 28 }} />
+                <div className="kpis" style={{ marginTop: 20 }}>
+                  {[0, 1, 2, 3].map((i) => <div key={i} className="skeleton" style={{ height: 84 }} />)}
+                </div>
+              </div>
+            )}
+            {companies.selected ? (
+              <CompanyWorkspace
+                key={companies.selected.id}
+                company={companies.selected}
+                onCompanyChanged={companies.refresh}
+                onDelete={companies.remove}
+                noModels={noModels}
+              />
+            ) : (
+              !companies.loading && !companies.error && <Welcome />
+            )}
+          </div>
         </main>
       </div>
     </div>
+  );
+}
+
+function App() {
+  return (
+    <FeedbackProvider>
+      <ErrorBoundary area="the app">
+        <Shell />
+      </ErrorBoundary>
+    </FeedbackProvider>
   );
 }
 

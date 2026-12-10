@@ -227,6 +227,21 @@ class LogsResponse(BaseModel):
     logs: List[LogEntry]
 
 
+class SavedAnswerCreate(BaseModel):
+    question: str = Field(..., min_length=1, max_length=4000)
+    answer: ModelResponse              # the answer exactly as /query returned it
+    asked_at: Optional[datetime] = None
+
+
+class SavedAnswerOut(BaseModel):
+    id: int
+    company_id: int
+    question: str
+    answer: ModelResponse
+    asked_at: Optional[datetime]
+    created_at: datetime
+
+
 def _company_out(company: Company, total: int = 0, ready: int = 0) -> CompanyOut:
     return CompanyOut(
         id=company.id, name=company.name, ticker=company.ticker, description=company.description,
@@ -500,3 +515,41 @@ async def get_logs(
                  timestamp=l.created_at.isoformat(), log_json=l.log_json)
         for l in logs
     ])
+
+
+# ============================================================================
+# Saved answers
+# ============================================================================
+
+def _saved_out(saved) -> SavedAnswerOut:
+    return SavedAnswerOut(
+        id=saved.id, company_id=saved.company_id, question=saved.question,
+        answer=saved.answer, asked_at=saved.asked_at, created_at=saved.created_at,
+    )
+
+
+@app.get("/companies/{company_id}/saved", response_model=List[SavedAnswerOut], tags=["Saved answers"])
+async def list_saved_answers(company_id: int, db: AsyncSession = Depends(get_db)):
+    await _require_company(db, company_id)
+    return [_saved_out(s) for s in await crud.list_saved_answers(db, company_id)]
+
+
+@app.post("/companies/{company_id}/saved", response_model=SavedAnswerOut, status_code=201, tags=["Saved answers"])
+async def save_answer(company_id: int, body: SavedAnswerCreate, db: AsyncSession = Depends(get_db)):
+    await _require_company(db, company_id)
+    saved = await crud.create_saved_answer(
+        db, company_id=company_id, question=body.question.strip(),
+        answer=body.answer.model_dump(), asked_at=body.asked_at,
+    )
+    await db.commit()
+    return _saved_out(saved)
+
+
+@app.delete("/saved/{saved_id}", status_code=204, tags=["Saved answers"])
+async def delete_saved_answer(saved_id: int, db: AsyncSession = Depends(get_db)):
+    saved = await crud.get_saved_answer(db, saved_id)
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Saved answer not found")
+    await crud.delete_saved_answer(db, saved)
+    await db.commit()
+
