@@ -43,6 +43,20 @@ function getRepairBadge(count) {
  *
  * `inline` prop skips the outer panel wrapper (used inside result cards).
  */
+const TASK_LABELS = {
+  planner: 'Planning the searches',
+  calc: 'Calculations',
+  answer: 'Writing the answer',
+};
+
+/** Steps in the order they run; anything unexpected goes last. */
+function orderedModels(modelsUsed) {
+  const order = Object.keys(TASK_LABELS);
+  return Object.entries(modelsUsed).sort(
+    ([a], [b]) => (order.indexOf(a) + 1 || 99) - (order.indexOf(b) + 1 || 99),
+  );
+}
+
 const AgentTrace = ({ agentTrace = null, inline = false }) => {
   const [open, setOpen] = useState(false);
 
@@ -53,6 +67,7 @@ const AgentTrace = ({ agentTrace = null, inline = false }) => {
     tool_results  = [],
     critic_verdict = 'unknown',
     repair_count   = 0,
+    models_used    = {},
   } = agentTrace;
 
   const header = (
@@ -84,6 +99,23 @@ const AgentTrace = ({ agentTrace = null, inline = false }) => {
 
   const body = open && (
     <div style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 16 }}>
+
+      {/* Which model handled each step */}
+      {Object.keys(models_used).length > 0 && (
+        <div>
+          <div style={{ fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.07em', color: 'var(--text-muted)', marginBottom: 8 }}>
+            Models used
+          </div>
+          <div className="trace-models">
+            {orderedModels(models_used).map(([task, model]) => (
+              <div key={task} className="trace-model-row">
+                <span style={{ color: 'var(--text-secondary)' }}>{TASK_LABELS[task] || task}</span>
+                <span className="trace-tool-name">{model}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Plan steps */}
       {plan.length > 0 && (
@@ -189,6 +221,7 @@ AgentTrace.propTypes = {
     })),
     critic_verdict: PropTypes.string,
     repair_count:   PropTypes.number,
+    models_used:    PropTypes.objectOf(PropTypes.string),
   }),
   inline: PropTypes.bool,
 };

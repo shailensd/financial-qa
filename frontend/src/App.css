@@ -753,3 +753,8 @@
 .cite-chip.cite-N { background: rgba(34,211,238,0.15); color: var(--cyan); cursor: default; }
 .cite-chip.cite-C { background: rgba(250,204,21,0.15); color: var(--yellow); cursor: default; }
 .citation-item.highlighted { background: rgba(99,102,241,0.08); }
+.trace-models { display: flex; flex-direction: column; gap: 4px; }
+.trace-model-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 12px;
+  padding: 6px 10px; background: rgba(0,0,0,0.15); border: 1px solid var(--border); border-radius: 8px;
+}

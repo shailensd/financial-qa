@@ -10,6 +10,7 @@ const READY_DOC = { id: 10, title: 'Acme S-1', doc_type: 'S-1', filename: 's1.pd
 
 const RESULT = {
   model: 'fast',
+  models_used: { planner: 'quick', answer: 'fast' },
   mode: 'research',
   response_text: 'Revenue grew 40% [S1].',
   confidence_score: 0.9,
@@ -22,7 +23,7 @@ const RESULT = {
 
 beforeEach(() => {
   localStorage.clear();
-  vi.mocked(api.getModels).mockResolvedValue({ default: 'fast', models: [{ id: 'fast', provider: 'groq', model: 'groq/x', available: true }] });
+  vi.mocked(api.getModels).mockResolvedValue({ routing: { answer: ['fast'] }, models: [{ id: 'fast', provider: 'groq', model: 'groq/x', available: true }] });
   vi.mocked(api.listCompanies).mockResolvedValue([COMPANY]);
   vi.mocked(api.listDocuments).mockResolvedValue([READY_DOC]);
   vi.mocked(api.getSentiment).mockResolvedValue({ article_count: 0, articles: [], daily: [] });
@@ -47,13 +48,22 @@ describe('App', () => {
     fireEvent.click(screen.getByRole('button', { name: /Ask/ }));
 
     await waitFor(() => expect(api.submitQuery).toHaveBeenCalled());
-    expect(api.submitQuery.mock.calls[0][0]).toMatchObject({ company_id: 1, query_text: 'How fast is revenue growing?', models: ['fast'] });
+    expect(api.submitQuery.mock.calls[0][0]).toMatchObject({ company_id: 1, query_text: 'How fast is revenue growing?' });
+    expect(api.submitQuery.mock.calls[0][0]).not.toHaveProperty('models');
     expect(api.submitQuery.mock.calls[0][0].session_id).toBe(localStorage.getItem('session_id:1'));
 
     expect(await screen.findByText('Research brief')).toBeInTheDocument();
+    expect(screen.queryByText(/Answered by/)).not.toBeInTheDocument();
     // Clicking the [S1] chip opens the cited passage.
     fireEvent.click(screen.getByRole('button', { name: 'S1' }));
     expect(await screen.findByText('Revenue grew 40% year over year.')).toBeInTheDocument();
+
+    // Which model handled each step lives in the trace, not the answer header.
+    fireEvent.click(screen.getByRole('button', { name: /How it was answered/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Agent Trace/ }));
+    expect(screen.getByText('Planning the searches')).toBeInTheDocument();
+    expect(screen.getByText('quick')).toBeInTheDocument();
+    expect(screen.getByText('Writing the answer').nextSibling).toHaveTextContent('fast');
   });
 
   it('shows query errors', async () => {
@@ -72,5 +82,12 @@ describe('App', () => {
     render(<App />);
     expect(await screen.findByText('No documents yet.')).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: 'Documents (0)' })).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('explains when no LLM is configured', async () => {
+    vi.mocked(api.getModels).mockResolvedValue({ routing: {}, models: [{ id: 'fast', available: false }] });
+    render(<App />);
+    expect(await screen.findByText(/No LLM is configured/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Ask/ })).toBeDisabled();
   });
 });

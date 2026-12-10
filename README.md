@@ -6,7 +6,7 @@ Research a company from **its own documents** and **the news**. Upload an IPO pr
 - **Grounded answers.** A Planner → Executor → Critic agent looks up passages, compares companies and does arithmetic. The critic then checks every number against the sources before an answer goes out. Citations are clickable `[S1]` chips that open the passage, with its page and section.
 - **News sentiment.** Finnhub company news (when the company has a ticker and a key is set), otherwise Google News or GDELT (no key needed). Each headline is scored by the configured LLM, with a keyword fallback. The aggregate is recency-weighted and shown alongside daily sentiment, key themes and the articles themselves.
 - **Research, not advice.** "Should I invest in X?" gets a balanced bull/bear brief that draws on the filings and the news, plus a disclaimer. Personal allocation requests ("put my savings in…") and price predictions are declined.
-- **API models, optional local model.** Groq, Gemini, OpenAI and Anthropic via LiteLLM: a model appears in the UI only when its key is set. Ollama is an opt-in for local or offline use. You can ask several models at once and compare the answers side by side.
+- **The right model for each step, with automatic failover.** There's no model picker. Planning, news scoring and summaries go to a fast model; calculations and answers go to a stronger one. If a model is rate limited, retired or down, the next model in that step's chain takes over, and a rate-limited model sits out a cooldown. Each answer shows which model wrote it. Providers: Groq, Gemini, OpenAI and Anthropic via LiteLLM (each used only when its key is set), plus opt-in Ollama for local use.
 
 ## Stack
 
@@ -71,7 +71,7 @@ npm run dev                    # http://localhost:5173 (set VITE_API_URL if the 
 ollama pull llama3.1:8b
 ```
 
-Then set `ENABLE_OLLAMA=true` in `backend/.env`. The `local` alias in `LLM_MODELS` points at `ollama/llama3.1:8b`; change it to use another model. In Docker, also set `OLLAMA_BASE_URL=http://host.docker.internal:11434`.
+Then set `ENABLE_OLLAMA=true` in `backend/.env`. The `local` alias in `LLM_MODELS` points at `ollama/llama3.1:8b`; change it to use another model. Enabled local models are used after the API models; put `local` first in `FAST_MODELS` / `SMART_MODELS` to prefer it. In Docker, also set `OLLAMA_BASE_URL=http://host.docker.internal:11434`.
 
 For a hosted deployment, use API models. Most hosts can't run a useful local model.
 
@@ -83,8 +83,9 @@ Everything is set by environment variables; see [.env.example](.env.example). Th
 |---|---|---|
 | `DATABASE_URL` | none (required) | Postgres with pgvector |
 | `GROQ_API_KEY` / `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | none | Each enables that provider's models |
-| `LLM_MODELS` | gpt-oss, qwen (Groq), gemini, gpt, claude, local | `alias=litellm/model` pairs shown in the UI |
-| `DEFAULT_MODEL` | first available | Used when a query names no model, and for news scoring |
+| `LLM_MODELS` | gpt-oss, qwen (Groq), gemini, gpt, claude, local | `alias=litellm/model` pairs |
+| `FAST_MODELS` | `qwen,gemini,gpt-oss` | Fallback chain for planning, news scoring/summaries, memory |
+| `SMART_MODELS` | `gpt-oss,gemini,qwen` | Fallback chain for calculations, answers, research briefs |
 | `ENABLE_OLLAMA` | `false` | Enables `ollama/...` models |
 | `FINNHUB_API_KEY` | none | Better company news for tickers; Google News / GDELT are used without it |
 | `EMBEDDING_MODEL` / `EMBEDDING_DIM` | `local/all-MiniLM-L6-v2` / 384 | The dimension is fixed by the migration |
@@ -115,14 +116,14 @@ question ─► RefusalGuard ─► Planner ─► Executor ─► Critic ─┬
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | DB, pgvector, available models, news source |
-| `GET` | `/models` | Configured model aliases and availability |
+| `GET` | `/models` | Configured models, availability, and each task's fallback chain |
 | `GET` / `POST` | `/companies` | List or create companies |
 | `GET` / `DELETE` | `/companies/{id}` | Fetch or delete a company (and all its data) |
 | `GET` / `POST` | `/companies/{id}/documents` | List documents, or upload one (multipart: `file`, `doc_type`, `title`) |
 | `GET` / `DELETE` | `/documents/{id}` | Status and progress, or delete |
 | `GET` | `/companies/{id}/sentiment` | Stored news, scores and aggregate |
 | `POST` | `/companies/{id}/news/refresh` | Fetch and score new articles |
-| `POST` | `/query` | `{session_id, company_id, query_text, models?}` |
+| `POST` | `/query` | `{session_id, company_id, query_text, model?}`; `model` only forces an alias first, for debugging |
 | `GET` | `/history`, `/logs` | Session history and pipeline logs |
 
 ## Tests

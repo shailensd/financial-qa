@@ -206,12 +206,7 @@ Provide a 150-word summary:"""
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
         ]
-        if model is None:
-            from app.config import settings
-            model = settings.resolved_default_model if settings else None
-        if model is None:
-            raise ValueError("No LLM model available for summarization")
-        compressed_summary = await router.acomplete(model=model, messages=messages)
+        compressed_summary, _ = await router.acomplete_routed("memory", messages, override=model)
         
         # Determine turn range for the compressed summary
         turn_range_start = turns_to_summarize[0].turn_range_start

@@ -2,8 +2,6 @@ import { useState } from 'react';
 import PropTypes from 'prop-types';
 import { SUGGESTED_QUESTIONS } from '../constants';
 
-const PROVIDER_LABEL = { groq: 'Groq', gemini: 'Google', openai: 'OpenAI', anthropic: 'Anthropic', ollama: 'Local' };
-
 function SendIcon() {
   return (
     <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
@@ -15,30 +13,20 @@ function SendIcon() {
 }
 
 /**
- * QueryInput: question box, model selection (from the backend's configured models), submit.
+ * QueryInput: question box and submit. The backend picks the model for each step.
  */
 const QueryInput = ({
-  onSubmit, loading = false, sessionId, companyName = '', models = [], defaultModel = null, disabledReason = '',
+  onSubmit, loading = false, sessionId, companyName = '', disabledReason = '',
 }) => {
   const [question, setQuestion] = useState('');
-  const [userSelection, setUserSelection] = useState(null); // null until the user picks models
   const [validationMsg, setValidationMsg] = useState('');
-
-  const fallback = defaultModel && models.some((m) => m.id === defaultModel) ? [defaultModel] : models.slice(0, 1).map((m) => m.id);
-  const kept = (userSelection || []).filter((id) => models.some((m) => m.id === id));
-  const selectedModels = userSelection === null ? fallback : kept;
-
-  const toggleModel = (id) => {
-    setUserSelection(selectedModels.includes(id) ? selectedModels.filter((m) => m !== id) : [...selectedModels, id]);
-  };
 
   const handleSubmit = (e) => {
     e.preventDefault();
     setValidationMsg('');
     if (disabledReason) return setValidationMsg(disabledReason);
     if (!question.trim()) return setValidationMsg('Please enter a question.');
-    if (!selectedModels.length) return setValidationMsg('Please select at least one model.');
-    onSubmit({ session_id: sessionId, query_text: question.trim(), models: selectedModels });
+    onSubmit({ session_id: sessionId, query_text: question.trim() });
   };
 
   const handleKeyDown = (e) => {
@@ -73,25 +61,7 @@ const QueryInput = ({
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-            <div>
-              <div className="form-label">Models</div>
-              {models.length === 0 ? (
-                <div className="inline-error">No models available: set an LLM API key on the server.</div>
-              ) : (
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {models.map((m) => (
-                    <label key={m.id} className={`model-pill${selectedModels.includes(m.id) ? ' selected' : ''}`} title={m.model}>
-                      <input type="checkbox" checked={selectedModels.includes(m.id)}
-                        onChange={() => toggleModel(m.id)} disabled={loading} />
-                      <span>{m.id}</span>
-                      <span style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>{PROVIDER_LABEL[m.provider] || m.provider}</span>
-                    </label>
-                  ))}
-                </div>
-              )}
-            </div>
-
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               {(validationMsg || disabledReason) && (
                 <span style={{ fontSize: 11.5, color: validationMsg ? 'var(--red)' : 'var(--text-muted)' }}>
@@ -124,12 +94,6 @@ QueryInput.propTypes = {
   loading: PropTypes.bool,
   sessionId: PropTypes.string.isRequired,
   companyName: PropTypes.string,
-  models: PropTypes.arrayOf(PropTypes.shape({
-    id: PropTypes.string.isRequired,
-    provider: PropTypes.string,
-    model: PropTypes.string,
-  })),
-  defaultModel: PropTypes.string,
   disabledReason: PropTypes.string,
 };
 

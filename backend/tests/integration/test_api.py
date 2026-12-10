@@ -89,7 +89,8 @@ async def test_upload_process_and_query(client):
                                           "query_text": "What was total revenue in 2024?"})
     assert r.status_code == 200, r.text
     result = r.json()["results"][0]
-    assert result["model"] == "fast"
+    assert result["model"] == "smart"   # answers use the smart tier
+    assert result["models_used"]["planner"] == "fast" and result["models_used"]["answer"] == "smart"
     assert "142.6" in result["response_text"]
     cit = result["citations"][0]
     assert cit["document_title"] == "Acme S-1" and "142.6" in cit["chunk_text"] and cit["source_id"].startswith("S")
@@ -116,7 +117,7 @@ async def test_query_requires_processed_documents_and_valid_models(client):
     body = {"session_id": "s", "company_id": company["id"], "query_text": "What is revenue?"}
     r = await client.post("/query", json=body)
     assert r.status_code == 409 and "no processed documents" in r.json()["detail"]
-    r = await client.post("/query", json={**body, "models": ["local"]})  # ollama disabled in tests
+    r = await client.post("/query", json={**body, "model": "local"})  # ollama disabled in tests
     assert r.status_code == 422
     assert (await client.post("/query", json={**body, "company_id": 999})).status_code == 404
 
@@ -170,7 +171,8 @@ async def test_news_fetch_failure_returns_502(client):
 async def test_models_and_health(client):
     models = (await client.get("/models")).json()
     by_id = {m["id"]: m for m in models["models"]}
-    assert models["default"] == "fast"
+    assert models["routing"]["planner"] == ["fast", "smart"]
+    assert models["routing"]["answer"] == ["smart", "fast"]
     assert by_id["fast"]["available"] and not by_id["local"]["available"]
     health = (await client.get("/health")).json()
     assert health["db"] == "connected" and health["models_available"] == ["fast", "smart"]

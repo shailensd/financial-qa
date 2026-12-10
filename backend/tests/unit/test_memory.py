@@ -59,7 +59,7 @@ async def test_db():
 def mock_llm_router():
     """Create a mock LLM router for testing."""
     router = Mock(spec=LLMRouter)
-    router.acomplete = AsyncMock(return_value="Compressed summary of the conversation covering Apple revenue and financial metrics.")
+    router.acomplete_routed = AsyncMock(return_value=("Compressed summary of the conversation covering Apple revenue and financial metrics.", "fast"))
     return router
 
 
@@ -297,13 +297,13 @@ async def test_summarize_basic(test_db, mock_llm_router):
     )
     
     # Verify LLM was called
-    assert mock_llm_router.acomplete.called
-    call_args = mock_llm_router.acomplete.call_args
+    assert mock_llm_router.acomplete_routed.called
+    call_args = mock_llm_router.acomplete_routed.call_args
     # Check keyword arguments
-    # Falls back to the configured default model when none is passed
-    from app.config import settings
-    assert call_args.kwargs["model"] == settings.resolved_default_model
-    messages = call_args.kwargs["messages"]
+    # Routed as the "memory" task (fast tier); no model override by default
+    assert call_args.args[0] == "memory"
+    assert call_args.kwargs["override"] is None
+    messages = call_args.args[1]
     assert len(messages) == 2
     assert "summarization assistant" in messages[0]["content"].lower()
     
@@ -364,7 +364,7 @@ async def test_summarize_with_provided_router(test_db, mock_llm_router):
     )
     
     # Should work without error
-    assert mock_llm_router.acomplete.called
+    assert mock_llm_router.acomplete_routed.called
 
 
 @pytest.mark.asyncio
@@ -379,7 +379,7 @@ async def test_summarize_empty_session(test_db, mock_llm_router):
     )
     
     # LLM should not be called
-    assert not mock_llm_router.acomplete.called
+    assert not mock_llm_router.acomplete_routed.called
 
 
 @pytest.mark.asyncio
@@ -404,7 +404,7 @@ async def test_summarize_insufficient_turns(test_db, mock_llm_router):
     )
     
     # LLM should not be called (not enough turns)
-    assert not mock_llm_router.acomplete.called
+    assert not mock_llm_router.acomplete_routed.called
     
     # Verify no compressed summary was created
     memories = await crud.get_recent_memory(db=test_db, session_id="session-123", limit=10)
@@ -442,7 +442,7 @@ async def test_summarize_every_5_turns_trigger(test_db, mock_llm_router):
             )
     
     # Verify LLM was called exactly twice (at turns 5 and 10)
-    assert mock_llm_router.acomplete.call_count == 2
+    assert mock_llm_router.acomplete_routed.call_count == 2
     
     # Verify two compressed summaries were created
     memories = await crud.get_recent_memory(db=test_db, session_id="session-123", limit=20)
@@ -694,9 +694,9 @@ async def test_memory_summarizer_trigger_sequence(test_db, mock_llm_router):
     )
     
     # Verify LLM was called exactly 4 times (once per trigger)
-    assert mock_llm_router.acomplete.call_count == 4, (
+    assert mock_llm_router.acomplete_routed.call_count == 4, (
         f"LLM should be called 4 times (turns 5, 10, 15, 20), "
-        f"but was called {mock_llm_router.acomplete.call_count} times"
+        f"but was called {mock_llm_router.acomplete_routed.call_count} times"
     )
     
     # Verify compressed summaries were created at the right intervals
