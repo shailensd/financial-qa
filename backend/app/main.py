@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import crud
 from app.agent.pipeline import run_agent_pipeline
+from app.auth import CurrentUser, auth_enabled, get_current_user
 from app.config import settings
 from app.database import SessionLocal, engine, get_db
 from app.ml.document_processor import SUPPORTED_EXTENSIONS
@@ -272,11 +273,19 @@ def _document_out(d: Document) -> DocumentOut:
     )
 
 
-async def _require_company(db: AsyncSession, company_id: int) -> Company:
+async def _require_company(db: AsyncSession, company_id: int, user: CurrentUser) -> Company:
+    """The company, if it belongs to the caller. Someone else's company is reported as not found."""
     company = await crud.get_company(db, company_id)
-    if company is None:
+    if company is None or company.owner_id != user.id:
         raise HTTPException(status_code=404, detail="Company not found")
     return company
+
+
+async def _require_document(db: AsyncSession, document_id: int, user: CurrentUser) -> Document:
+    document = await crud.get_document(db, document_id)
+    if document is None or (await crud.get_company(db, document.company_id)).owner_id != user.id:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return document
 
 
 # ============================================================================
@@ -308,7 +317,16 @@ async def health_check(db: AsyncSession = Depends(get_db)):
         "models_available": models,
         "news": ("finnhub+" if settings.finnhub_api_key else "") + "google_news+gdelt",
         "embedding_model": settings.embedding_model,
+        "auth": "clerk" if auth_enabled() else "none",
     }
+
+
+@app.get("/auth/config", tags=["System"])
+async def auth_config():
+    """What the frontend needs to sign users in. The publishable key is public by design."""
+    if not auth_enabled():
+        return {"provider": None, "publishable_key": None}
+    return {"provider": "clerk", "publishable_key": settings.clerk_publishable_key}
 
 
 @app.get("/models", tags=["System"])
@@ -321,29 +339,31 @@ async def list_models():
 # ============================================================================
 
 @app.get("/companies", response_model=List[CompanyOut], tags=["Companies"])
-async def list_companies(db: AsyncSession = Depends(get_db)):
-    return [_company_out(c, total, ready) for c, total, ready in await crud.list_companies(db)]
+async def list_companies(db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    return [_company_out(c, total, ready) for c, total, ready in await crud.list_companies(db, owner_id=user.id)]
 
 
 @app.post("/companies", response_model=CompanyOut, status_code=201, tags=["Companies"])
-async def create_company(body: CompanyCreate, db: AsyncSession = Depends(get_db)):
-    if await crud.get_company_by_name(db, body.name):
+async def create_company(body: CompanyCreate, db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    if await crud.get_company_by_name(db, body.name, owner_id=user.id):
         raise HTTPException(status_code=409, detail=f"A company named '{body.name}' already exists")
-    company = await crud.create_company(db, name=body.name, ticker=body.ticker, description=body.description)
+    company = await crud.create_company(
+        db, name=body.name, ticker=body.ticker, description=body.description, owner_id=user.id,
+    )
     await db.commit()
     return _company_out(company)
 
 
 @app.get("/companies/{company_id}", response_model=CompanyOut, tags=["Companies"])
-async def get_company(company_id: int, db: AsyncSession = Depends(get_db)):
-    company = await _require_company(db, company_id)
+async def get_company(company_id: int, db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    company = await _require_company(db, company_id, user)
     docs = await crud.list_documents(db, company_id)
     return _company_out(company, len(docs), sum(d.status == "ready" for d in docs))
 
 
 @app.delete("/companies/{company_id}", status_code=204, tags=["Companies"])
-async def delete_company(company_id: int, db: AsyncSession = Depends(get_db)):
-    company = await _require_company(db, company_id)
+async def delete_company(company_id: int, db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    company = await _require_company(db, company_id, user)
     await crud.delete_company(db, company)
     await db.commit()
 
@@ -353,8 +373,8 @@ async def delete_company(company_id: int, db: AsyncSession = Depends(get_db)):
 # ============================================================================
 
 @app.get("/companies/{company_id}/documents", response_model=List[DocumentOut], tags=["Documents"])
-async def list_documents(company_id: int, db: AsyncSession = Depends(get_db)):
-    await _require_company(db, company_id)
+async def list_documents(company_id: int, db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    await _require_company(db, company_id, user)
     return [_document_out(d) for d in await crud.list_documents(db, company_id)]
 
 
@@ -365,9 +385,10 @@ async def upload_document(
     title: Optional[str] = Form(None),
     doc_type: str = Form("other"),
     db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ):
     """Accept a PDF/HTML/TXT upload and process it in the background. Poll GET /documents/{id}."""
-    await _require_company(db, company_id)
+    await _require_company(db, company_id, user)
     filename = Path(file.filename or "upload").name
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
@@ -401,18 +422,13 @@ async def upload_document(
 
 
 @app.get("/documents/{document_id}", response_model=DocumentOut, tags=["Documents"])
-async def get_document(document_id: int, db: AsyncSession = Depends(get_db)):
-    document = await crud.get_document(db, document_id)
-    if document is None:
-        raise HTTPException(status_code=404, detail="Document not found")
-    return _document_out(document)
+async def get_document(document_id: int, db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    return _document_out(await _require_document(db, document_id, user))
 
 
 @app.delete("/documents/{document_id}", status_code=204, tags=["Documents"])
-async def delete_document(document_id: int, db: AsyncSession = Depends(get_db)):
-    document = await crud.get_document(db, document_id)
-    if document is None:
-        raise HTTPException(status_code=404, detail="Document not found")
+async def delete_document(document_id: int, db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    document = await _require_document(db, document_id, user)
     await crud.delete_document(db, document)
     await db.commit()
 
@@ -437,13 +453,13 @@ async def _sentiment_out(db: AsyncSession, company: Company) -> SentimentOut:
 
 
 @app.get("/companies/{company_id}/sentiment", response_model=SentimentOut, tags=["News"])
-async def get_sentiment(company_id: int, db: AsyncSession = Depends(get_db)):
-    return await _sentiment_out(db, await _require_company(db, company_id))
+async def get_sentiment(company_id: int, db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    return await _sentiment_out(db, await _require_company(db, company_id, user))
 
 
 @app.post("/companies/{company_id}/news/refresh", response_model=RefreshOut, tags=["News"])
-async def refresh_news(company_id: int, model: Optional[str] = Query(None), db: AsyncSession = Depends(get_db)):
-    company = await _require_company(db, company_id)
+async def refresh_news(company_id: int, model: Optional[str] = Query(None), db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    company = await _require_company(db, company_id, user)
     if model and model not in settings.available_models:
         raise HTTPException(status_code=422, detail=f"Model '{model}' is not available")
     router = get_llm_router() if settings.available_models else None  # no LLM: keyword scoring
@@ -460,9 +476,9 @@ async def refresh_news(company_id: int, model: Optional[str] = Query(None), db: 
 # ============================================================================
 
 @app.get("/companies/{company_id}/quote", response_model=QuoteOut, tags=["News"])
-async def get_quote(company_id: int, db: AsyncSession = Depends(get_db)):
+async def get_quote(company_id: int, db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
     """Latest stock price for the company's ticker (Finnhub; fetched on request, cached ~30 s)."""
-    company = await _require_company(db, company_id)
+    company = await _require_company(db, company_id, user)
     if not company.ticker:
         raise HTTPException(status_code=404, detail=f"{company.name} has no ticker, so there is no stock price.")
     try:
@@ -473,8 +489,8 @@ async def get_quote(company_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @app.post("/query", response_model=QueryResponse, tags=["Query"])
-async def query_endpoint(request: QueryRequest, db: AsyncSession = Depends(get_db)):
-    company = await _require_company(db, request.company_id)
+async def query_endpoint(request: QueryRequest, db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    company = await _require_company(db, request.company_id, user)
     available = settings.available_models
     if not available:
         raise HTTPException(status_code=503, detail="No LLM is configured. Set an API key or ENABLE_OLLAMA=true.")
@@ -487,8 +503,8 @@ async def query_endpoint(request: QueryRequest, db: AsyncSession = Depends(get_d
         raise HTTPException(status_code=409, detail=f"{company.name} {detail}. Upload a document and wait for it to finish.")
 
     result = await run_agent_pipeline(
-        query=request.query_text, session_id=request.session_id, model_override=request.model,
-        company_id=company.id, company_name=company.name, db=db,
+        query=request.query_text, session_id=user.session(request.session_id), model_override=request.model,
+        company_id=company.id, company_name=company.name, owner_id=user.id, db=db,
         retriever=get_retriever(), db_session_factory=SessionLocal, llm_router=get_llm_router(),
     )
     chunks = {c.id: c for c in await crud.get_chunks_by_ids(db, [c["chunk_id"] for c in result["citations"]])}
@@ -518,8 +534,8 @@ async def query_endpoint(request: QueryRequest, db: AsyncSession = Depends(get_d
 # ============================================================================
 
 @app.get("/history", response_model=HistoryResponse, tags=["Session"])
-async def get_history(session_id: str = Query(..., min_length=1, max_length=100), db: AsyncSession = Depends(get_db)):
-    history = await crud.get_session_history(db, session_id)
+async def get_history(session_id: str = Query(..., min_length=1, max_length=100), db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    history = await crud.get_session_history(db, user.session(session_id))
     return HistoryResponse(session_id=session_id, turns=[
         HistoryTurn(
             query_id=q.id, query_text=q.query_text, timestamp=q.timestamp.isoformat(), model_used=r.model_used,
@@ -529,16 +545,26 @@ async def get_history(session_id: str = Query(..., min_length=1, max_length=100)
     ])
 
 
+def _unscoped(session_id: str, user: CurrentUser) -> str:
+    """Show users their session ids as they chose them, without the user prefix."""
+    prefix = user.session("")
+    return session_id[len(prefix):] if user.id and session_id.startswith(prefix) else session_id
+
+
 @app.get("/logs", response_model=LogsResponse, tags=["Logging"])
 async def get_logs(
     session_id: Optional[str] = Query(None),
     query_id: Optional[int] = Query(None),
     limit: int = Query(100, ge=1, le=1000),
     db: AsyncSession = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
 ):
-    logs = await crud.get_logs(db=db, session_id=session_id, query_id=query_id, limit=limit)
+    logs = await crud.get_logs(
+        db=db, session_id=user.session(session_id) if session_id else None, query_id=query_id, limit=limit,
+        session_prefix=user.session("") if user.id else None,
+    )
     return LogsResponse(logs=[
-        LogEntry(log_id=l.id, session_id=l.session_id, query_id=l.query_id,
+        LogEntry(log_id=l.id, session_id=_unscoped(l.session_id, user), query_id=l.query_id,
                  timestamp=l.created_at.isoformat(), log_json=l.log_json)
         for l in logs
     ])
@@ -556,26 +582,26 @@ def _saved_out(saved) -> SavedAnswerOut:
 
 
 @app.get("/companies/{company_id}/saved", response_model=List[SavedAnswerOut], tags=["Saved answers"])
-async def list_saved_answers(company_id: int, db: AsyncSession = Depends(get_db)):
-    await _require_company(db, company_id)
+async def list_saved_answers(company_id: int, db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    await _require_company(db, company_id, user)
     return [_saved_out(s) for s in await crud.list_saved_answers(db, company_id)]
 
 
 @app.post("/companies/{company_id}/saved", response_model=SavedAnswerOut, status_code=201, tags=["Saved answers"])
-async def save_answer(company_id: int, body: SavedAnswerCreate, db: AsyncSession = Depends(get_db)):
-    await _require_company(db, company_id)
+async def save_answer(company_id: int, body: SavedAnswerCreate, db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
+    await _require_company(db, company_id, user)
     saved = await crud.create_saved_answer(
         db, company_id=company_id, question=body.question.strip(),
-        answer=body.answer.model_dump(), asked_at=body.asked_at,
+        answer=body.answer.model_dump(), asked_at=body.asked_at, owner_id=user.id,
     )
     await db.commit()
     return _saved_out(saved)
 
 
 @app.delete("/saved/{saved_id}", status_code=204, tags=["Saved answers"])
-async def delete_saved_answer(saved_id: int, db: AsyncSession = Depends(get_db)):
+async def delete_saved_answer(saved_id: int, db: AsyncSession = Depends(get_db), user: CurrentUser = Depends(get_current_user)):
     saved = await crud.get_saved_answer(db, saved_id)
-    if saved is None:
+    if saved is None or (await crud.get_company(db, saved.company_id)).owner_id != user.id:
         raise HTTPException(status_code=404, detail="Saved answer not found")
     await crud.delete_saved_answer(db, saved)
     await db.commit()

@@ -4,6 +4,21 @@ const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL || 'http://localhost:8000',
 });
 
+/* ── Sign-in ───────────────────────────────────────────────────── */
+
+// Set by AuthGate when Clerk sign-in is on: returns the current session token (refreshed by Clerk).
+let tokenGetter = null;
+export const setAuthTokenGetter = (fn) => { tokenGetter = fn; };
+
+api.interceptors.request.use(async (config) => {
+  const token = tokenGetter ? await tokenGetter() : null;
+  if (token) config.headers.Authorization = `Bearer ${token}`;
+  return config;
+});
+
+/** `{provider: 'clerk' | null, publishable_key}`: whether the backend requires sign-in. */
+export const getAuthConfig = async () => (await api.get('/auth/config')).data;
+
 // Normalize errors to { message, status, data }
 api.interceptors.response.use(
   (response) => response,

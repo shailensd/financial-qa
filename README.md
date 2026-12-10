@@ -9,6 +9,7 @@ Research a company from **its own documents** and **the news**. Upload an IPO pr
 - **Saved answers.** Save any answer to keep it with its sources. Saved answers are stored in Postgres per company and listed beside the Research tab; each one opens in full, with working citation chips, even after the cited document is deleted.
 - **Stock price.** For companies with a ticker, the header shows the latest US trade price, day change and range from Finnhub. It loads with the page, refreshes on demand and every minute while the tab is visible.
 - **The right model for each step, with automatic failover.** There's no model picker. Planning, news scoring and summaries go to a fast model; calculations and answers go to a stronger one. If a model is rate limited, retired or down, the next model in that step's chain takes over, and a rate-limited model sits out a cooldown. "How it was answered" under each answer shows which model handled each step. Providers: Groq, Gemini, OpenAI and Anthropic via LiteLLM (each used only when its key is set), plus opt-in Ollama for local use.
+- **Sign-in with Clerk (optional).** Set `CLERK_PUBLISHABLE_KEY` and users sign in (email, Google and whatever else you enable in Clerk) before they see anything. Each user's companies, documents, news, saved answers and conversation history are private to them. Without the key the app runs as a single user with no login.
 - **A UI built for research.** Light and dark themes (following the OS, with a toggle), a summary strip per company (documents, indexed passages, sentiment, articles), confirmation dialogs for anything destructive, keyboard navigation and a mobile layout.
 
 ## Stack
@@ -24,6 +25,7 @@ Research a company from **its own documents** and **the news**. Upload an IPO pr
 | Embeddings | `all-MiniLM-L6-v2` locally by default, or any LiteLLM embedding model |
 | News | Finnhub (with a key), then Google News RSS and GDELT (no key) |
 | Prices | Finnhub `/quote` (free plan), cached ~30 s per symbol |
+| Sign-in | Clerk (`@clerk/react` in the UI; the API verifies Clerk session tokens with PyJWT against Clerk's JWKS) |
 
 ## Quick start (Docker)
 
@@ -92,9 +94,27 @@ Everything is set by environment variables; see [.env.example](.env.example). Th
 | `SMART_MODELS` | `gpt-oss,gemini,qwen` | Fallback chain for calculations, answers, research briefs |
 | `ENABLE_OLLAMA` | `false` | Enables `ollama/...` models |
 | `FINNHUB_API_KEY` | none | Company news and stock prices for tickers. Without it, news uses Google News / GDELT and prices are hidden |
+| `CLERK_PUBLISHABLE_KEY` | none | Turns on sign-in. Without it the app is single-user with no login |
+| `CLERK_AUTHORIZED_PARTIES` | `CORS_ORIGINS` | Origins whose Clerk session tokens are accepted |
 | `EMBEDDING_MODEL` / `EMBEDDING_DIM` | `local/all-MiniLM-L6-v2` / 384 | The dimension is fixed by the migration |
 | `MAX_UPLOAD_MB` | 100 | Upload size limit |
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated |
+
+## Sign-in (Clerk)
+
+1. Create an application at [clerk.com](https://clerk.com) and choose the sign-in methods you want (email, Google, ...).
+2. Copy its **publishable** key (Dashboard → API Keys, `pk_test_...`) into `backend/.env` as `CLERK_PUBLISHABLE_KEY` (`VITE_CLERK_PUBLISHABLE_KEY`, the name in Clerk's Vite guide, works too). The secret key isn't needed.
+3. Restart the backend (`docker compose up -d --build backend`). The frontend reads the key from `GET /auth/config` at startup, so it needs no rebuild.
+
+The frontend sends the Clerk session token with every request as `Authorization: Bearer <token>`. The API checks its signature against the Clerk instance's public keys, as well as its expiry, issuer and origin (`azp`), and uses the Clerk user id as the owner of everything that user creates. Another user's ids are reported as "not found". Conversation sessions are namespaced per user, and the agent's COMPARE tool only looks at the user's own companies. `/`, `/health`, `/models` and `/auth/config` stay public.
+
+**Existing data.** Data created before sign-in was turned on has no owner, so signed-in users don't see it. To hand it to one account, copy the user id (`user_...`) from the Clerk dashboard and run:
+
+```bash
+docker compose exec db psql -U findoc -d findoc -c "UPDATE companies SET owner_id = 'user_...' WHERE owner_id IS NULL; UPDATE saved_answers SET owner_id = 'user_...' WHERE owner_id IS NULL;"
+```
+
+For production, use a Clerk production instance (`pk_live_...`) and set `CORS_ORIGINS` (or `CLERK_AUTHORIZED_PARTIES`) to your site's origin.
 
 ## How it works
 
@@ -119,9 +139,12 @@ question ─► RefusalGuard ─► Planner ─► Executor ─► Critic ─┬
 
 ## API
 
+With sign-in on, every endpoint except `/`, `/health`, `/models` and `/auth/config` needs `Authorization: Bearer <Clerk session token>`.
+
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/health` | DB, pgvector, available models, news source |
+| `GET` | `/health` | DB, pgvector, available models, news source, sign-in mode |
+| `GET` | `/auth/config` | Whether sign-in is on, and the Clerk publishable key |
 | `GET` | `/models` | Configured models, availability, and each task's fallback chain |
 | `GET` / `POST` | `/companies` | List or create companies |
 | `GET` / `DELETE` | `/companies/{id}` | Fetch or delete a company (and all its data) |
@@ -155,6 +178,7 @@ cd frontend && npm test
 backend/
   app/
     main.py                 FastAPI app and endpoints
+    auth.py                 Clerk session-token verification, per-user scoping
     config.py               settings, model registry
     models.py, crud.py      SQLAlchemy models and data access
     ml/                     document_processor, embeddings, hybrid_retrieval, llm_router
@@ -167,7 +191,8 @@ frontend/
     App.jsx                 app shell and company workspace: Research / Documents / News tabs
     index.css, App.css      design tokens (light/dark) and layout
     components/             AnswerCard, AnswerText, CitationList, AgentTrace, QueryInput, SavedAnswers, PriceTag,
-                            CompanySidebar, DocumentsPanel, SentimentPanel, Feedback (dialogs, toasts), ErrorBoundary, Icons
+                            CompanySidebar, DocumentsPanel, SentimentPanel, Feedback (dialogs, toasts), ErrorBoundary, Icons,
+                            AuthGate (Clerk sign-in screen, account menu)
     hooks/                  useCompanies, useDocuments, useSentiment, useSavedAnswers, useQuote, useModels, useQuery,
                             useSession, useTheme
     lib/format.js           number, price, date and sentiment formatting
@@ -177,7 +202,7 @@ docker-compose.yml          pgvector Postgres + backend + frontend
 
 ## Limitations
 
-- Single user for now. Companies carry an `owner_id` so authentication can be added without a schema rewrite.
+- Data is private per user, with no sharing or teams yet (Clerk organizations would be the natural next step).
 - Ingestion runs inside the API process. Run one worker, or move ingestion to a job queue before scaling out.
 - Scanned (image-only) PDFs have no text layer, and OCR isn't included.
 - Sentiment is an automated reading of headlines, not investment advice.

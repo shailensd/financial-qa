@@ -24,6 +24,30 @@ describe('API client', () => {
   });
   afterEach(() => { api.defaults.adapter = originalAdapter; });
 
+  test('adds the session token when sign-in is on, and nothing otherwise', async () => {
+    await client.listCompanies();
+    expect(calls[0].headers.Authorization).toBeUndefined();
+
+    client.setAuthTokenGetter(async () => 'jwt-123');
+    try {
+      await client.listCompanies();
+      expect(calls[1].headers.Authorization).toBe('Bearer jwt-123');
+    } finally {
+      client.setAuthTokenGetter(null);
+    }
+
+    client.setAuthTokenGetter(async () => null);   // signed out mid-request: no header
+    await client.listCompanies();
+    expect(calls[2].headers.Authorization).toBeUndefined();
+    client.setAuthTokenGetter(null);
+  });
+
+  test('getAuthConfig', async () => {
+    reply = () => ok({ provider: 'clerk', publishable_key: 'pk_test_x' });
+    expect(await client.getAuthConfig()).toEqual({ provider: 'clerk', publishable_key: 'pk_test_x' });
+    expect(calls[0].url).toBe('/auth/config');
+  });
+
   test('uses localhost:8000 by default', () => {
     expect(api.defaults.baseURL).toMatch(/localhost:8000/);
   });

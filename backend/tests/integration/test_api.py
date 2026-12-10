@@ -55,8 +55,8 @@ async def create_company(client, name="Acme Robotics", ticker="acme"):
     return r.json()
 
 
-async def upload(client, company_id, content=SAMPLE_FILING.encode(), filename="acme-s1.txt", **form):
-    r = await client.post(f"/companies/{company_id}/documents",
+async def upload(client, company_id, content=SAMPLE_FILING.encode(), filename="acme-s1.txt", headers=None, **form):
+    r = await client.post(f"/companies/{company_id}/documents", headers=headers,
                           files={"file": (filename, content, "text/plain")}, data={"doc_type": "S-1", **form})
     return r
 
