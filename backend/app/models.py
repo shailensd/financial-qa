@@ -9,6 +9,7 @@ Tables:
 - queries/responses/citations: Q&A history and grounding
 - memory_summaries: per-session conversational memory
 - logs:             structured agent execution traces
+- saved_answers:    answers the user chose to keep, stored as self-contained snapshots
 
 `owner_id` columns are reserved for multi-user support; the app is single-user for now.
 """
@@ -77,6 +78,7 @@ class Company(Base):
 
     documents = relationship("Document", back_populates="company", cascade="all, delete-orphan", passive_deletes=True)
     news_articles = relationship("NewsArticle", back_populates="company", cascade="all, delete-orphan", passive_deletes=True)
+    saved_answers = relationship("SavedAnswer", back_populates="company", cascade="all, delete-orphan", passive_deletes=True)
 
     __table_args__ = (UniqueConstraint("owner_id", "name", name="uq_company_owner_name"),)
 
@@ -215,3 +217,24 @@ class Log(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
 
     query = relationship("Query", back_populates="logs")
+
+
+class SavedAnswer(Base):
+    """An answer the user saved for later reference.
+
+    `answer` is a full snapshot of the API answer (text, citations with their passage
+    text, trace, models used), so it stays readable even if the cited document is
+    later deleted or the conversation history is pruned.
+    """
+
+    __tablename__ = "saved_answers"
+
+    id = Column(Integer, primary_key=True, index=True)
+    company_id = Column(Integer, ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True)
+    owner_id = Column(String, nullable=True, index=True)
+    question = Column(Text, nullable=False)
+    answer = Column(JSON, nullable=False)
+    asked_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
+
+    company = relationship("Company", back_populates="saved_answers")

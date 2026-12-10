@@ -1,20 +1,12 @@
 import { useState } from 'react';
 import PropTypes from 'prop-types';
 import { SUGGESTED_QUESTIONS } from '../constants';
+import { IconSend } from './Icons';
 
-function SendIcon() {
-  return (
-    <svg width="13" height="13" viewBox="0 0 24 24" fill="none"
-      stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-      <line x1="22" y1="2" x2="11" y2="13" />
-      <polygon points="22 2 15 22 11 13 2 9 22 2" />
-    </svg>
-  );
-}
+const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+const MOD = isMac ? '⌘' : 'Ctrl';
 
-/**
- * QueryInput: question box and submit. The backend picks the model for each step.
- */
+/** Question composer. The backend picks the model for each step. */
 const QueryInput = ({
   onSubmit, loading = false, sessionId, companyName = '', disabledReason = '',
 }) => {
@@ -33,59 +25,49 @@ const QueryInput = ({
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleSubmit(e);
   };
 
-  return (
-    <div className="query-card">
-      <form onSubmit={handleSubmit}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div>
-            <label htmlFor="qin-question" className="form-label">
-              Ask about {companyName || 'this company'}
-            </label>
-            <textarea
-              id="qin-question"
-              rows={2}
-              value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-              onKeyDown={handleKeyDown}
-              disabled={loading}
-              placeholder="e.g. What are the main risks in the S-1? (⌘+Enter to send)"
-              className="form-input"
-              style={{ resize: 'vertical' }}
-            />
-            <div className="suggestions">
-              {SUGGESTED_QUESTIONS.map((q) => (
-                <button key={q} type="button" className="suggestion" onClick={() => setQuestion(q)} disabled={loading}>
-                  {q}
-                </button>
-              ))}
-            </div>
-          </div>
+  const note = validationMsg || disabledReason;
 
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 10, flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              {(validationMsg || disabledReason) && (
-                <span style={{ fontSize: 11.5, color: validationMsg ? 'var(--red)' : 'var(--text-muted)' }}>
-                  {validationMsg || disabledReason}
-                </span>
-              )}
-              <button type="submit" disabled={loading || Boolean(disabledReason)} className="submit-btn" title="Submit (⌘+Enter)">
-                {loading ? (
-                  <>
-                    <span className="btn-spinner" />
-                    Researching…
-                  </>
-                ) : (
-                  <>
-                    <SendIcon />
-                    Ask
-                  </>
-                )}
-              </button>
-            </div>
+  return (
+    <section className="card composer" aria-label="Ask a question">
+      <form onSubmit={handleSubmit} noValidate>
+        <label htmlFor="qin-question" className="form-label">Ask about {companyName || 'this company'}</label>
+        <div className="composer-box">
+          <textarea
+            id="qin-question"
+            className="form-input"
+            rows={2}
+            value={question}
+            onChange={(e) => { setQuestion(e.target.value); if (validationMsg) setValidationMsg(''); }}
+            onKeyDown={handleKeyDown}
+            disabled={loading}
+            placeholder="e.g. How fast is revenue growing, and what are the margins?"
+            aria-describedby={note ? 'qin-note' : 'qin-hint'}
+            aria-invalid={Boolean(validationMsg)}
+          />
+          <div className="composer-bar">
+            <span className="composer-hint" id="qin-hint">
+              <kbd>{MOD}</kbd> <kbd>Enter</kbd> to send
+            </span>
+            <button type="submit" disabled={loading || Boolean(disabledReason)} className="btn btn-primary" title={`Submit (${MOD}+Enter)`}>
+              {loading ? <><span className="spinner" /> Researching…</> : <><IconSend size={13} /> Ask</>}
+            </button>
           </div>
         </div>
+        {note && (
+          <p id="qin-note" className="composer-note" role={validationMsg ? 'alert' : undefined}
+            style={{ color: validationMsg ? 'var(--neg)' : 'var(--text-3)' }}>
+            {note}
+          </p>
+        )}
+        <div className="suggestions" aria-label="Suggested questions">
+          {SUGGESTED_QUESTIONS.map((q) => (
+            <button key={q} type="button" className="suggestion" onClick={() => setQuestion(q)} disabled={loading}>
+              {q}
+            </button>
+          ))}
+        </div>
       </form>
-    </div>
+    </section>
   );
 };
 

@@ -24,28 +24,36 @@ describe('AnswerText', () => {
   });
 });
 
+describe('AnswerText lists', () => {
+  it('renders bullets that follow a heading line as a list', () => {
+    const { container } = render(<AnswerText text={'**Amount raised**\n- Net proceeds $1.2B [S4]\n- Price $90\nClosing note.'} />);
+    expect(container.querySelector('.answer-h')).toHaveTextContent('Amount raised');
+    expect(container.querySelectorAll('li')).toHaveLength(2);
+    expect(container.textContent).not.toContain('- Net');
+    expect(screen.getByText('Closing note.')).toBeInTheDocument();
+  });
+});
+
 describe('CompanySidebar', () => {
   it('lists companies and creates one', async () => {
     const onAdd = vi.fn().mockResolvedValue({});
     const onSelect = vi.fn();
-    render(<CompanySidebar companies={[COMPANY]} selectedId={null} onSelect={onSelect} onAdd={onAdd} onDelete={vi.fn()} />);
+    render(<CompanySidebar companies={[COMPANY]} selectedId={null} onSelect={onSelect} onAdd={onAdd} />);
     fireEvent.click(screen.getByText('Acme Robotics'));
     expect(onSelect).toHaveBeenCalledWith(1);
 
-    fireEvent.click(screen.getByLabelText('Add company'));
+    fireEvent.click(screen.getByRole('button', { name: /New company/ }));
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: ' Beta Corp ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create company' }));
     expect(onAdd).toHaveBeenCalledWith({ name: 'Beta Corp', ticker: null });
   });
 
-  it('asks before deleting the selected company', () => {
-    const onDelete = vi.fn();
-    vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
-    render(<CompanySidebar companies={[COMPANY]} selectedId={1} onSelect={vi.fn()} onAdd={vi.fn()} onDelete={onDelete} />);
-    fireEvent.click(screen.getByText('Delete company'));
-    expect(onDelete).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByText('Delete company'));
-    expect(onDelete).toHaveBeenCalledWith(1);
+  it('filters a long company list', () => {
+    const many = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo'].map((n, i) => ({ ...COMPANY, id: i + 1, name: n, ticker: null }));
+    render(<CompanySidebar companies={many} selectedId={1} onSelect={vi.fn()} onAdd={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText('Filter companies'), { target: { value: 'ech' } });
+    expect(screen.getByText('Echo')).toBeInTheDocument();
+    expect(screen.queryByText('Alpha')).not.toBeInTheDocument();
   });
 });
 
@@ -61,7 +69,21 @@ describe('DocumentsPanel', () => {
     expect(screen.getByText('Ready')).toBeInTheDocument();
     expect(screen.getByText('Processing 40%')).toBeInTheDocument();
     expect(screen.getByText('No text found')).toBeInTheDocument();
-    expect(screen.getByText(/2.4 MB · 210 pages · 900 passages/)).toBeInTheDocument();
+    const row = screen.getByText('Acme S-1').closest('tr');
+    expect(row).toHaveTextContent('2.4 MB');
+    expect(row).toHaveTextContent('210');
+    expect(row).toHaveTextContent('900');
+  });
+
+  it('asks before deleting a document', async () => {
+    const onDelete = vi.fn().mockResolvedValue();
+    vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    render(<DocumentsPanel company={COMPANY} documents={docs} uploads={[]} onUpload={vi.fn()} onDelete={onDelete} />);
+    fireEvent.click(screen.getByLabelText('Delete Acme S-1'));
+    await Promise.resolve();
+    expect(onDelete).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByLabelText('Delete Acme S-1'));
+    await vi.waitFor(() => expect(onDelete).toHaveBeenCalledWith(1));
   });
 
   it('uploads selected files with the chosen type', () => {

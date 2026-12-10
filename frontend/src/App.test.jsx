@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import App from './App';
 import * as api from './services/api';
 
@@ -29,7 +29,20 @@ beforeEach(() => {
   vi.mocked(api.getSentiment).mockResolvedValue({ article_count: 0, articles: [], daily: [] });
   vi.mocked(api.getHistory).mockResolvedValue({ turns: [] });
   vi.mocked(api.submitQuery).mockResolvedValue({ results: [RESULT] });
+  vi.mocked(api.listSavedAnswers).mockResolvedValue([]);
+  vi.mocked(api.saveAnswer).mockImplementation(async (companyId, body) => ({
+    id: 77, company_id: companyId, created_at: new Date().toISOString(), ...body,
+  }));
+  vi.mocked(api.deleteSavedAnswer).mockResolvedValue({});
 });
+
+async function askQuestion(text = 'How fast is revenue growing?') {
+  const question = await screen.findByLabelText(/Ask about/);
+  await waitFor(() => expect(screen.getByRole('button', { name: /Ask/ })).not.toBeDisabled());
+  fireEvent.change(question, { target: { value: text } });
+  fireEvent.click(screen.getByRole('button', { name: /Ask/ }));
+  return screen.findByRole('heading', { name: text });
+}
 
 describe('App', () => {
   it('shows the onboarding state when there are no companies', async () => {
@@ -60,7 +73,6 @@ describe('App', () => {
 
     // Which model handled each step lives in the trace, not the answer header.
     fireEvent.click(screen.getByRole('button', { name: /How it was answered/ }));
-    fireEvent.click(screen.getByRole('button', { name: /Agent Trace/ }));
     expect(screen.getByText('Planning the searches')).toBeInTheDocument();
     expect(screen.getByText('quick')).toBeInTheDocument();
     expect(screen.getByText('Writing the answer').nextSibling).toHaveTextContent('fast');
@@ -81,7 +93,90 @@ describe('App', () => {
     vi.mocked(api.listDocuments).mockResolvedValue([]);
     render(<App />);
     expect(await screen.findByText('No documents yet.')).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Documents (0)' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: /^Documents/ })).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('confirms in a dialog before deleting a company', async () => {
+    vi.mocked(api.deleteCompany).mockResolvedValue({});
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /Delete company/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Delete Acme Robotics?' });
+    expect(dialog).toHaveTextContent('cannot be undone');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(api.deleteCompany).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Delete company/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete permanently' }));
+    await waitFor(() => expect(api.deleteCompany).toHaveBeenCalledWith(1));
+  });
+
+  it('keeps earlier answers in the thread, newest first', async () => {
+    vi.mocked(api.submitQuery)
+      .mockResolvedValueOnce({ results: [RESULT] })
+      .mockResolvedValueOnce({ results: [{ ...RESULT, mode: undefined, response_text: 'Margins are 20% [S1].' }] });
+    render(<App />);
+    const question = await screen.findByLabelText(/Ask about/);
+    await waitFor(() => expect(screen.getByRole('button', { name: /Ask/ })).not.toBeDisabled());
+    for (const q of ['First question?', 'Second question?']) {
+      fireEvent.change(question, { target: { value: q } });
+      fireEvent.click(screen.getByRole('button', { name: /Ask/ }));
+      expect(await screen.findByRole('heading', { name: q })).toBeInTheDocument();
+    }
+    const headings = screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent);
+    expect(headings.indexOf('Second question?')).toBeLessThan(headings.indexOf('First question?'));
+  });
+
+  it('toggles the colour theme and remembers it', async () => {
+    render(<App />);
+    const before = document.documentElement.getAttribute('data-theme') || 'light';
+    fireEvent.click(await screen.findByRole('button', { name: /Switch to (dark|light) theme/ }));
+    const after = document.documentElement.getAttribute('data-theme');
+    expect(after).not.toBe(before);
+    expect(localStorage.getItem('theme')).toBe(after);
+  });
+
+  it('saves an answer, lists it under Saved answers and unsaves it', async () => {
+    render(<App />);
+    expect(await screen.findByText(/Nothing saved yet/)).toBeInTheDocument();
+    await askQuestion();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.saveAnswer).toHaveBeenCalled());
+    const [companyId, body] = api.saveAnswer.mock.calls[0];
+    expect(companyId).toBe(1);
+    expect(body.question).toBe('How fast is revenue growing?');
+    expect(body.answer).toMatchObject({ response_text: 'Revenue grew 40% [S1].', citations: RESULT.citations });
+    expect(body.asked_at).toBeTruthy();
+
+    const savedBtn = await screen.findByRole('button', { name: 'Saved' });
+    expect(savedBtn).toHaveAttribute('aria-pressed', 'true');
+    const panel = screen.getByRole('region', { name: /Saved answers/ });
+    expect(within(panel).getByText('How fast is revenue growing?')).toBeInTheDocument();
+
+    fireEvent.click(savedBtn);
+    await waitFor(() => expect(api.deleteSavedAnswer).toHaveBeenCalledWith(77));
+    expect(await screen.findByRole('button', { name: 'Save' })).toBeInTheDocument();
+    expect(within(panel).queryByText('How fast is revenue growing?')).not.toBeInTheDocument();
+  });
+
+  it('opens a saved answer from the panel with its sources, and removes it after confirming', async () => {
+    vi.mocked(api.listSavedAnswers).mockResolvedValue([{
+      id: 5, company_id: 1, question: 'What are the risks?', asked_at: '2026-12-01T10:00:00Z',
+      created_at: '2026-12-01T10:05:00Z', answer: { ...RESULT, response_text: 'Competition is the main risk [S1].' },
+    }]);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /What are the risks\?/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Saved answer' });
+    expect(within(dialog).getByText(/Competition is the main risk/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'S1' }));
+    expect(await within(dialog).findByText('Revenue grew 40% year over year.')).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Saved' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove' }));
+    await waitFor(() => expect(api.deleteSavedAnswer).toHaveBeenCalledWith(5));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.getByText(/Nothing saved yet/)).toBeInTheDocument();
   });
 
   it('explains when no LLM is configured', async () => {
@@ -89,5 +184,20 @@ describe('App', () => {
     render(<App />);
     expect(await screen.findByText(/No LLM is configured/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Ask/ })).toBeDisabled();
+  });
+});
+
+describe('Dialogs', () => {
+  it('keeps focus in the field being typed in', async () => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /New company/ }));
+    const name = await screen.findByLabelText('Name');
+    const ticker = screen.getByLabelText(/Ticker/);
+    ticker.focus();
+    fireEvent.change(ticker, { target: { value: 'ab' } });
+    fireEvent.change(ticker, { target: { value: 'abc' } });
+    expect(document.activeElement).toBe(ticker);
+    expect(ticker).toHaveValue('ABC');
+    expect(name).toHaveValue('');
   });
 });

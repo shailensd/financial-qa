@@ -20,6 +20,7 @@ from app.models import (
     Citation,
     MemorySummary,
     Log,
+    SavedAnswer,
 )
 
 
@@ -525,3 +526,35 @@ async def count_raw_turns(db: AsyncSession, session_id: str) -> int:
         MemorySummary.turn_range_start == MemorySummary.turn_range_end,
     )
     return int((await db.execute(stmt)).scalar() or 0)
+
+
+# ============================================================================
+# Saved Answers
+# ============================================================================
+
+async def create_saved_answer(
+    db: AsyncSession, company_id: int, question: str, answer: dict, asked_at=None,
+) -> SavedAnswer:
+    saved = SavedAnswer(company_id=company_id, question=question, answer=answer, asked_at=asked_at)
+    db.add(saved)
+    await db.flush()
+    await db.refresh(saved)
+    return saved
+
+
+async def list_saved_answers(db: AsyncSession, company_id: int) -> List[SavedAnswer]:
+    stmt = (
+        select(SavedAnswer)
+        .where(SavedAnswer.company_id == company_id)
+        .order_by(desc(SavedAnswer.created_at), desc(SavedAnswer.id))
+    )
+    return list((await db.execute(stmt)).scalars().all())
+
+
+async def get_saved_answer(db: AsyncSession, saved_id: int) -> Optional[SavedAnswer]:
+    return await db.get(SavedAnswer, saved_id)
+
+
+async def delete_saved_answer(db: AsyncSession, saved: SavedAnswer) -> None:
+    await db.delete(saved)
+    await db.flush()

@@ -216,7 +216,7 @@ describe('AgentTrace Component', () => {
     render(<AgentTrace agentTrace={mockAgentTrace} />);
     const headerButton = screen.getByRole('button', { expanded: false });
     fireEvent.click(headerButton);
-    expect(screen.getByText('Repair iterations')).toBeInTheDocument();
+    expect(screen.getByText('Revisions')).toBeInTheDocument();
     const repairCounts = screen.getAllByText('0');
     expect(repairCounts.length).toBeGreaterThan(0);
   });

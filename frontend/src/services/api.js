@@ -77,4 +77,11 @@ export const uploadDocument = async (companyId, file, { title, docType = 'other'
 export const getSentiment = async (companyId) => (await api.get(`/companies/${companyId}/sentiment`)).data;
 export const refreshNews = async (companyId) => (await api.post(`/companies/${companyId}/news/refresh`)).data;
 
+/* ── Saved answers ─────────────────────────────────────────────── */
+
+export const listSavedAnswers = async (companyId) => (await api.get(`/companies/${companyId}/saved`)).data;
+/** @param {{question: string, answer: object, asked_at?: string}} body */
+export const saveAnswer = async (companyId, body) => (await api.post(`/companies/${companyId}/saved`, body)).data;
+export const deleteSavedAnswer = async (id) => api.delete(`/saved/${id}`);
+
 export default api;

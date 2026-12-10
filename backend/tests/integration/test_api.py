@@ -176,3 +176,60 @@ async def test_models_and_health(client):
     assert by_id["fast"]["available"] and not by_id["local"]["available"]
     health = (await client.get("/health")).json()
     assert health["db"] == "connected" and health["models_available"] == ["fast", "smart"]
+
+
+SAVED_ANSWER = {
+    "model": "smart", "models_used": {"planner": "fast", "answer": "smart"}, "mode": "qa",
+    "response_text": "Total revenue was $142.6 million in 2024 [S1].",
+    "confidence_score": 0.9, "refusal_flag": False, "refusal_reason": None, "repair_count": 0,
+    "citations": [{"source_id": "S1", "chunk_id": 7, "chunk_text": "Revenue: $142.6 million",
+                   "relevance_score": 0.8, "document_title": "Acme S-1", "page_number": 3}],
+    "agent_trace": {"plan": [], "tool_results": [], "critic_verdict": "approved"},
+    "latency_ms": 1200,
+}
+
+
+@pytest.mark.asyncio
+async def test_saved_answers_crud(client):
+    company = await create_company(client)
+    cid = company["id"]
+    assert (await client.get(f"/companies/{cid}/saved")).json() == []
+
+    first = await client.post(f"/companies/{cid}/saved", json={
+        "question": "  What was revenue?  ", "answer": SAVED_ANSWER, "asked_at": "2026-12-09T10:00:00Z"})
+    assert first.status_code == 201, first.text
+    first = first.json()
+    assert first["question"] == "What was revenue?"
+    # The snapshot keeps the cited passage text, so it survives document deletion.
+    assert first["answer"]["citations"][0]["chunk_text"] == "Revenue: $142.6 million"
+    assert first["answer"]["models_used"] == {"planner": "fast", "answer": "smart"}
+    assert first["asked_at"].startswith("2026-12-09T10:00")
+
+    second = (await client.post(f"/companies/{cid}/saved", json={"question": "Margins?", "answer": SAVED_ANSWER})).json()
+    listed = (await client.get(f"/companies/{cid}/saved")).json()
+    assert [s["id"] for s in listed] == [second["id"], first["id"]]   # newest first
+
+    assert (await client.delete(f"/saved/{first['id']}")).status_code == 204
+    assert (await client.delete(f"/saved/{first['id']}")).status_code == 404
+    assert [s["id"] for s in (await client.get(f"/companies/{cid}/saved")).json()] == [second["id"]]
+
+
+@pytest.mark.asyncio
+async def test_saved_answers_validation_and_scoping(client):
+    acme = (await create_company(client))["id"]
+    beta = (await create_company(client, name="Beta Corp", ticker=None))["id"]
+
+    assert (await client.post(f"/companies/{acme}/saved", json={"question": "", "answer": SAVED_ANSWER})).status_code == 422
+    bad = {k: v for k, v in SAVED_ANSWER.items() if k != "response_text"}
+    assert (await client.post(f"/companies/{acme}/saved", json={"question": "q", "answer": bad})).status_code == 422
+    assert (await client.post("/companies/9999/saved", json={"question": "q", "answer": SAVED_ANSWER})).status_code == 404
+    assert (await client.get("/companies/9999/saved")).status_code == 404
+
+    await client.post(f"/companies/{acme}/saved", json={"question": "q", "answer": SAVED_ANSWER})
+    assert (await client.get(f"/companies/{beta}/saved")).json() == []   # per company
+
+    # Deleting the company deletes its saved answers.
+    assert (await client.delete(f"/companies/{acme}")).status_code == 204
+    await create_company(client)
+    new_acme = next(c["id"] for c in (await client.get("/companies")).json() if c["name"] == "Acme Robotics")
+    assert (await client.get(f"/companies/{new_acme}/saved")).json() == []

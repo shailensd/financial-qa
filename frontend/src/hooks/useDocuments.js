@@ -12,6 +12,7 @@ const useDocuments = (companyId, onChange) => {
   const [documents, setDocuments] = useState([]);
   const [uploads, setUploads] = useState([]); // [{name, progress}]
   const [error, setError] = useState(null);
+  const [loaded, setLoaded] = useState(false); // first fetch finished (until then, counts are unknown)
   const onChangeRef = useRef(onChange);
   useEffect(() => { onChangeRef.current = onChange; }, [onChange]);
 
@@ -27,6 +28,8 @@ const useDocuments = (companyId, onChange) => {
       setError(null);
     } catch (err) {
       setError(err);
+    } finally {
+      setLoaded(true);
     }
   }, [companyId]);
 
@@ -63,7 +66,7 @@ const useDocuments = (companyId, onChange) => {
     onChangeRef.current?.();
   }, [refresh]);
 
-  return { documents, uploads, upload, remove, refresh, error };
+  return { documents, uploads, upload, remove, refresh, error, loaded };
 };
 
 export default useDocuments;
