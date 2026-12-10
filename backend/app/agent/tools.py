@@ -66,6 +66,7 @@ class ToolContext:
     retriever: HybridRetriever
     db_session_factory: Callable
     calc_vars: Dict[str, float]
+    owner_id: Optional[str] = None  # COMPARE only resolves companies that belong to this user
 
 
 # ----------------------------------------------------------------------------
@@ -195,7 +196,7 @@ async def _resolve_company(name: str, ctx: ToolContext) -> tuple[int, str, str]:
     Returns (company_id, company_name, remaining_qualifier).
     """
     async with ctx.db_session_factory() as db:
-        companies = await crud.list_companies(db)
+        companies = await crud.list_companies(db, owner_id=ctx.owner_id)
     lowered = name.lower()
     for company, _total, _ready in sorted(companies, key=lambda r: -len(r[0].name)):
         for alias in filter(None, [company.name, company.ticker]):

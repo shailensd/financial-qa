@@ -491,6 +491,7 @@ async def get_logs(
     session_id: Optional[str] = None,
     query_id: Optional[int] = None,
     limit: int = 100,
+    session_prefix: Optional[str] = None,
 ) -> List[Log]:
     """
     Retrieve structured logs with optional filtering.
@@ -512,6 +513,9 @@ async def get_logs(
         stmt = stmt.where(Log.session_id == session_id)
     if query_id:
         stmt = stmt.where(Log.query_id == query_id)
+    if session_prefix:
+        # Signed-in users only see logs of their own (namespaced) sessions.
+        stmt = stmt.where(Log.session_id.startswith(session_prefix, autoescape=True))
     
     stmt = stmt.order_by(desc(Log.created_at)).limit(limit)
     
@@ -533,9 +537,9 @@ async def count_raw_turns(db: AsyncSession, session_id: str) -> int:
 # ============================================================================
 
 async def create_saved_answer(
-    db: AsyncSession, company_id: int, question: str, answer: dict, asked_at=None,
+    db: AsyncSession, company_id: int, question: str, answer: dict, asked_at=None, owner_id: Optional[str] = None,
 ) -> SavedAnswer:
-    saved = SavedAnswer(company_id=company_id, question=question, answer=answer, asked_at=asked_at)
+    saved = SavedAnswer(company_id=company_id, question=question, answer=answer, asked_at=asked_at, owner_id=owner_id)
     db.add(saved)
     await db.flush()
     await db.refresh(saved)

@@ -27,9 +27,10 @@ available model missing from a chain is appended at the end, so the app keeps wo
 with whatever keys are set.
 """
 
+import base64
 from typing import Dict, List, Optional
 
-from pydantic import field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -51,6 +52,20 @@ DEFAULT_LLM_MODELS = (
     "claude=anthropic/claude-haiku-5-5,"
     "local=ollama/llama3.1:8b"
 )
+
+
+def frontend_api_from_publishable_key(key: str) -> str:
+    """`pk_test_<base64("example.clerk.accounts.dev$")>` -> `example.clerk.accounts.dev`."""
+    try:
+        prefix, env, encoded = key.strip().split("_", 2)
+        if prefix != "pk" or env not in ("test", "live"):
+            raise ValueError
+        decoded = base64.b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
+        if not decoded.endswith("$") or "." not in decoded:
+            raise ValueError
+        return decoded[:-1]
+    except Exception:
+        raise ValueError("CLERK_PUBLISHABLE_KEY is not a valid Clerk publishable key (pk_test_... or pk_live_...)")
 
 
 class Settings(BaseSettings):
@@ -98,6 +113,23 @@ class Settings(BaseSettings):
 
     # --- API ------------------------------------------------------------------
     cors_origins: str = "http://localhost:5173"
+
+    # --- Sign-in (Clerk) ------------------------------------------------------
+    # Set to turn on sign-in. Without it the app runs as a single user with no login.
+    # VITE_CLERK_PUBLISHABLE_KEY (the name in Clerk's Vite quickstart) is accepted too.
+    clerk_publishable_key: Optional[str] = Field(
+        None, validation_alias=AliasChoices("CLERK_PUBLISHABLE_KEY", "VITE_CLERK_PUBLISHABLE_KEY", "clerk_publishable_key"),
+    )
+    # Origins allowed to use a session token (its `azp`); defaults to CORS_ORIGINS.
+    clerk_authorized_parties: Optional[str] = None
+
+    @field_validator("clerk_publishable_key")
+    @classmethod
+    def _check_clerk_key(cls, v: Optional[str]) -> Optional[str]:
+        v = (v or "").strip() or None
+        if v:
+            frontend_api_from_publishable_key(v)  # raises ValueError if malformed
+        return v
 
     @field_validator("database_url")
     @classmethod

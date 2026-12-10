@@ -22,6 +22,9 @@ _TEST_ENV = {
     "OPENAI_API_KEY": "",
     "ANTHROPIC_API_KEY": "",
     "FINNHUB_API_KEY": "",
+    "CLERK_PUBLISHABLE_KEY": "",  # sign-in off unless a test turns it on
+    "VITE_CLERK_PUBLISHABLE_KEY": "",
+    "CLERK_AUTHORIZED_PARTIES": "",
     "ENABLE_OLLAMA": "false",
     "EMBEDDING_MODEL": "local/test-embedder",
     "EMBEDDING_DIM": "64",

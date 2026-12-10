@@ -42,6 +42,7 @@ class AgentState(TypedDict, total=False):
     models_used: Dict[str, str]    # task -> alias that actually answered
     company_id: int
     company_name: str
+    owner_id: Optional[str]
 
     mode: str                    # "qa" | "research"
     refusal: bool
@@ -329,6 +330,7 @@ async def executor_node(state: AgentState, config: RunnableConfig = None) -> Dic
         retriever=_cfg(config, "retriever"),
         db_session_factory=_cfg(config, "db_session_factory"),
         calc_vars={},
+        owner_id=state.get("owner_id"),
     )
     tool_results: List[Dict[str, Any]] = []
     sources: List[Dict[str, Any]] = []
@@ -685,6 +687,7 @@ async def run_agent_pipeline(
     db_session_factory: Any,
     llm_router: Any,
     model_override: Optional[str] = None,
+    owner_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run the agent, persist query/response/citations/log, and return the result.
 
@@ -702,6 +705,7 @@ async def run_agent_pipeline(
         "models_used": {},
         "company_id": company_id,
         "company_name": company_name,
+        "owner_id": owner_id,
         "repair_count": 0,
         "turn_count": 0,
         "refusal": False,

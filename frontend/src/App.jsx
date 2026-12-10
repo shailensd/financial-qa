@@ -21,6 +21,7 @@ import useSavedAnswers from './hooks/useSavedAnswers';
 import useSentiment from './hooks/useSentiment';
 import useSession from './hooks/useSession';
 import useTheme from './hooks/useTheme';
+import { AccountMenu } from './components/AuthGate';
 import { capitalize, formatNumber, formatRelative, formatScore, sentimentTone } from './lib/format';
 
 /* ── KPI strip ───────────────────────────────────────────────────── */
@@ -389,6 +390,7 @@ function Shell() {
         >
           {theme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
         </button>
+        <AccountMenu />
       </header>
 
       <div className="shell">

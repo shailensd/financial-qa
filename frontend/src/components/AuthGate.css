@@ -1,0 +1,40 @@
+/* Sign-in screens. Loaded before App.css, so only design tokens from index.css are used here. */
+
+.auth-root { display: contents; }
+
+.auth-splash {
+  min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 18px; padding: 24px; background: var(--bg);
+}
+
+.auth-alert {
+  display: flex; align-items: flex-start; gap: 10px; max-width: 460px; padding: 14px 16px;
+  border-radius: var(--radius); font-size: var(--fs-sm); line-height: 1.5;
+  border: 1px solid var(--neg-line); background: var(--neg-soft); color: var(--neg);
+}
+.auth-alert svg { flex-shrink: 0; margin-top: 2px; }
+
+.auth-page {
+  min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); background: var(--bg);
+}
+.auth-intro {
+  display: flex; flex-direction: column; justify-content: center; gap: 18px; padding: 56px clamp(32px, 6vw, 88px);
+  background: var(--surface); border-right: 1px solid var(--border);
+}
+.auth-brand { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 700; color: var(--text); letter-spacing: -0.01em; }
+.auth-intro h1 { margin: 18px 0 0; max-width: 460px; font-size: 30px; line-height: 1.2; letter-spacing: -0.02em; color: var(--text); }
+.auth-intro p { margin: 0; max-width: 440px; font-size: var(--fs-md); line-height: 1.6; color: var(--text-2); }
+.auth-points { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 10px; font-size: var(--fs-md); color: var(--text-2); }
+.auth-points li { display: flex; align-items: center; gap: 10px; }
+.auth-points svg { color: var(--pos); flex-shrink: 0; }
+.auth-form { display: flex; align-items: center; justify-content: center; padding: 40px 24px; }
+
+.account-menu { display: inline-flex; align-items: center; margin-left: 4px; }
+
+@media (max-width: 860px) {
+  .auth-page { grid-template-columns: 1fr; }
+  .auth-intro { border-right: 0; border-bottom: 1px solid var(--border); padding: 32px 24px; gap: 12px; }
+  .auth-intro h1 { font-size: 22px; margin-top: 8px; }
+  .auth-points { display: none; }
+  .auth-form { align-items: flex-start; padding: 24px 12px 40px; }
+}
