@@ -60,7 +60,6 @@ function ResultCard({ result }) {
     <div className="result-card animate-fade-in">
       <div className="result-card-header">
         <div className="model-name">
-          <span>{result.model}</span>
           {result.mode === 'research' && <span className="badge badge-cyan">Research brief</span>}
         </div>
         {!result.refusal_flag && result.confidence_score != null && (
@@ -102,7 +101,10 @@ function ResultCard({ result }) {
       )}
       {result.agent_trace && showTrace && (
         <div style={{ borderTop: '1px solid var(--border)' }}>
-          <AgentTrace agentTrace={{ ...result.agent_trace, repair_count: result.repair_count }} inline />
+          <AgentTrace
+            agentTrace={{ ...result.agent_trace, repair_count: result.repair_count, models_used: result.models_used }}
+            inline
+          />
         </div>
       )}
     </div>
@@ -110,7 +112,7 @@ function ResultCard({ result }) {
 }
 
 /* ── Company workspace ───────────────────────────────────────────── */
-function CompanyWorkspace({ company, onCompanyChanged, onAsked, models, defaultModel }) {
+function CompanyWorkspace({ company, onCompanyChanged, onAsked, noModels }) {
   const { sessionId } = useSession(company.id);
   const { submit, clear, loading, error, results } = useQuery();
   const docs = useDocuments(company.id, onCompanyChanged);
@@ -121,9 +123,9 @@ function CompanyWorkspace({ company, onCompanyChanged, onAsked, models, defaultM
 
   const readyCount = docs.documents.filter((d) => d.status === 'ready').length;
   const processing = docs.documents.some((d) => d.status === 'queued' || d.status === 'processing');
-  const disabledReason = readyCount
-    ? ''
-    : processing ? 'Documents are still processing…' : 'Upload a document first.';
+  let disabledReason = '';
+  if (noModels) disabledReason = 'No LLM is configured: add an API key to backend/.env and restart the backend.';
+  else if (!readyCount) disabledReason = processing ? 'Documents are still processing…' : 'Upload a document first.';
 
   const ask = async (payload) => {
     await submit({ ...payload, company_id: company.id });
@@ -157,8 +159,6 @@ function CompanyWorkspace({ company, onCompanyChanged, onAsked, models, defaultM
               loading={loading}
               sessionId={sessionId}
               companyName={company.name}
-              models={models}
-              defaultModel={defaultModel}
               disabledReason={disabledReason}
             />
           )}
@@ -215,7 +215,7 @@ function CompanyWorkspace({ company, onCompanyChanged, onAsked, models, defaultM
 /* ── App ─────────────────────────────────────────────────────────── */
 function App() {
   const companies = useCompanies();
-  const { available, defaultModel, error: modelsError } = useModels();
+  const { loaded: modelsLoaded, available, error: modelsError } = useModels();
   const [historyTick, setHistoryTick] = useState(0);
 
   return (
@@ -258,8 +258,7 @@ function App() {
               company={companies.selected}
               onCompanyChanged={companies.refresh}
               onAsked={() => setHistoryTick((t) => t + 1)}
-              models={available}
-              defaultModel={defaultModel}
+              noModels={modelsLoaded && available.length === 0}
             />
           ) : (
             !companies.loading && (

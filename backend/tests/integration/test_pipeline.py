@@ -41,7 +41,7 @@ def cite(sources, needle):
 async def run(session_factory, retriever, llm, query, company_id, session_id="s1"):
     async with session_factory() as db:
         return await run_agent_pipeline(
-            query=query, session_id=session_id, model_used="fast", company_id=company_id,
+            query=query, session_id=session_id, company_id=company_id,
             company_name="Acme Robotics", db=db, retriever=retriever,
             db_session_factory=session_factory, llm_router=llm,
         )

@@ -15,6 +15,16 @@ A model is only offered to users when its provider is usable: its API key is set
 (GROQ_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, ...) or, for
 `ollama/...` models, ENABLE_OLLAMA=true. That way the same image works in a cloud
 deployment (API keys only) and on a laptop (local Ollama).
+
+Users don't pick models. Each kind of LLM call (a "task") uses a tier, and each tier is
+an ordered fallback chain of aliases:
+
+    FAST_MODELS="qwen,gemini,gpt-oss"     # planning, news scoring, summaries
+    SMART_MODELS="gpt-oss,gemini,qwen"    # calculations, answers, research briefs
+
+If the first model is rate limited or down, the router moves to the next one. Any
+available model missing from a chain is appended at the end, so the app keeps working
+with whatever keys are set.
 """
 
 from typing import Dict, List, Optional
@@ -22,6 +32,16 @@ from typing import Dict, List, Optional
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+
+# Which tier each kind of LLM call uses.
+TASK_TIERS: Dict[str, str] = {
+    "planner": "fast",        # choose tools; short JSON output, latency matters
+    "calc": "smart",          # write arithmetic from figures in the passages
+    "answer": "smart",        # grounded answer / research brief; quality matters most
+    "news_scoring": "fast",   # batch sentiment JSON for headlines
+    "news_summary": "fast",   # themes paragraph for the news panel
+    "memory": "fast",         # compress conversation history
+}
 
 DEFAULT_LLM_MODELS = (
     "gpt-oss=groq/openai/gpt-oss-120b,"
@@ -54,7 +74,9 @@ class Settings(BaseSettings):
 
     # --- LLMs ---------------------------------------------------------------
     llm_models: str = DEFAULT_LLM_MODELS
-    default_model: Optional[str] = None   # alias; falls back to first available
+    fast_models: str = "qwen,gemini,gpt-oss"    # fallback chain for quick, high-volume tasks
+    smart_models: str = "gpt-oss,gemini,qwen"   # fallback chain for answers and reasoning
+    default_model: Optional[str] = None   # legacy; routing uses FAST_MODELS / SMART_MODELS
     enable_ollama: bool = False
     ollama_base_url: str = "http://localhost:11434"
     llm_timeout_seconds: int = 60
@@ -113,6 +135,20 @@ class Settings(BaseSettings):
     @property
     def available_models(self) -> List[str]:
         return [alias for alias, model in self.model_registry.items() if self.provider_available(model)]
+
+    def _tier_aliases(self, tier: str) -> List[str]:
+        raw = self.smart_models if tier == "smart" else self.fast_models
+        return [a.strip() for a in raw.split(",") if a.strip()]
+
+    def task_chain(self, task: str) -> List[str]:
+        """Available aliases to try for `task`, best first."""
+        available = self.available_models
+        preferred = [a for a in self._tier_aliases(TASK_TIERS.get(task, "smart")) if a in available]
+        return preferred + [a for a in available if a not in preferred]
+
+    @property
+    def routing(self) -> Dict[str, List[str]]:
+        return {task: self.task_chain(task) for task in TASK_TIERS}
 
     @property
     def resolved_default_model(self) -> Optional[str]:

@@ -30,14 +30,15 @@ const useQuery = () => {
    * @param {Object} payload - Query payload
    * @param {string} payload.session_id - Session UUID
    * @param {string} payload.query_text - User's question
-   * @param {string[]} payload.models - Array of model names (e.g., ["gpt-oss", "gemini"])
-   * @param {string} payload.company - Company name (e.g., "Apple")
+   * @param {number} payload.company_id - Company to search
+   * @param {string} [payload.model] - Optional alias to try first (normally omitted: the backend routes each step)
    * 
    * Expected response structure:
    * {
    *   results: [
    *     {
-   *       model: "gpt-oss",
+   *       model: "gpt-oss",              // model that wrote the answer
+   *       models_used: { planner: "qwen", answer: "gpt-oss" },
    *       response_text: "Apple's net income...",
    *       confidence_score: 0.92,
    *       refusal_flag: false,
@@ -72,11 +73,6 @@ const useQuery = () => {
       setError(validationError);
       return;
     }
-    if (!payload.models || payload.models.length === 0) {
-      const validationError = new Error('At least one model must be selected');
-      setError(validationError);
-      return;
-    }
 
     setLoading(true);
     setError(null);
@@ -92,8 +88,7 @@ const useQuery = () => {
         // Add this query to the history
         const historyEntry = {
           query_text: payload.query_text,
-          models: payload.models,
-          company: payload.company,
+          company_id: payload.company_id,
           timestamp: new Date().toISOString(),
           results: responseData.results,
         };

@@ -164,7 +164,11 @@ class QueryRequest(BaseModel):
     session_id: str = Field(..., min_length=1, max_length=100)
     company_id: int
     query_text: str = Field(..., min_length=3, max_length=2000)
-    models: Optional[List[str]] = Field(None, max_length=4, description="Model aliases; default model if omitted")
+    model: Optional[str] = Field(
+        None, max_length=50,
+        description="Optional alias to try first for every step. Normally omitted: each step is routed "
+                    "to the best available model, with automatic failover.",
+    )
 
 
 class CitationOut(BaseModel):
@@ -178,7 +182,8 @@ class CitationOut(BaseModel):
 
 
 class ModelResponse(BaseModel):
-    model: str
+    model: str                       # alias that wrote the answer
+    models_used: Dict[str, str] = {}  # task -> alias (planner, calc, answer)
     mode: str
     response_text: str
     confidence_score: float
@@ -191,7 +196,7 @@ class ModelResponse(BaseModel):
 
 
 class QueryResponse(BaseModel):
-    results: List[ModelResponse]
+    results: List[ModelResponse]  # one result; a list for API compatibility
 
 
 class HistoryTurn(BaseModel):
@@ -279,7 +284,7 @@ async def health_check(db: AsyncSession = Depends(get_db)):
 
 @app.get("/models", tags=["System"])
 async def list_models():
-    return {"models": LLMRouter().describe_models(), "default": settings.resolved_default_model}
+    return {"models": LLMRouter().describe_models(), "routing": settings.routing}
 
 
 # ============================================================================
@@ -412,7 +417,7 @@ async def refresh_news(company_id: int, model: Optional[str] = Query(None), db: 
     company = await _require_company(db, company_id)
     if model and model not in settings.available_models:
         raise HTTPException(status_code=422, detail=f"Model '{model}' is not available")
-    router = get_llm_router() if settings.available_models else None
+    router = get_llm_router() if settings.available_models else None  # no LLM: keyword scoring
     try:
         stats = await news_service.refresh_company_news(db, company, router, model)
     except RuntimeError as e:
@@ -429,44 +434,41 @@ async def refresh_news(company_id: int, model: Optional[str] = Query(None), db: 
 async def query_endpoint(request: QueryRequest, db: AsyncSession = Depends(get_db)):
     company = await _require_company(db, request.company_id)
     available = settings.available_models
-    models = request.models or ([settings.resolved_default_model] if settings.resolved_default_model else [])
-    if not models:
+    if not available:
         raise HTTPException(status_code=503, detail="No LLM is configured. Set an API key or ENABLE_OLLAMA=true.")
-    unavailable = [m for m in models if m not in available]
-    if unavailable:
-        raise HTTPException(status_code=422, detail=f"Unavailable models: {unavailable}. Available: {available}")
+    if request.model and request.model not in available:
+        raise HTTPException(status_code=422, detail=f"Model '{request.model}' is not available. Available: {available}")
 
     docs = await crud.list_documents(db, company.id)
     if not any(d.status == "ready" for d in docs):
         detail = "is still processing" if any(d.status in ("queued", "processing") for d in docs) else "has no processed documents"
         raise HTTPException(status_code=409, detail=f"{company.name} {detail}. Upload a document and wait for it to finish.")
 
-    results: List[ModelResponse] = []
-    for model in models:  # sequential: avoids provider rate limits
-        result = await run_agent_pipeline(
-            query=request.query_text, session_id=request.session_id, model_used=model,
-            company_id=company.id, company_name=company.name, db=db,
-            retriever=get_retriever(), db_session_factory=SessionLocal, llm_router=get_llm_router(),
-        )
-        chunks = {c.id: c for c in await crud.get_chunks_by_ids(db, [c["chunk_id"] for c in result["citations"]])}
-        citations = []
-        for c in result["citations"]:
-            chunk = chunks.get(c["chunk_id"])
-            if chunk is None:
-                continue
-            citations.append(CitationOut(
-                source_id=c.get("source_id"), chunk_id=chunk.id, chunk_text=chunk.chunk_text,
-                relevance_score=c.get("relevance_score", 0.0),
-                document_title=chunk.document.title if chunk.document else None,
-                page_number=chunk.page_number, section_label=chunk.section_label,
-            ))
-        results.append(ModelResponse(
-            model=model, mode=result.get("mode", "qa"), response_text=result["response_text"],
-            confidence_score=result["confidence_score"], refusal_flag=result["refusal_flag"],
-            refusal_reason=result["refusal_reason"], repair_count=result["repair_count"],
-            citations=citations, agent_trace=result["agent_trace"], latency_ms=result["latency_ms"],
+    result = await run_agent_pipeline(
+        query=request.query_text, session_id=request.session_id, model_override=request.model,
+        company_id=company.id, company_name=company.name, db=db,
+        retriever=get_retriever(), db_session_factory=SessionLocal, llm_router=get_llm_router(),
+    )
+    chunks = {c.id: c for c in await crud.get_chunks_by_ids(db, [c["chunk_id"] for c in result["citations"]])}
+    citations = []
+    for c in result["citations"]:
+        chunk = chunks.get(c["chunk_id"])
+        if chunk is None:
+            continue
+        citations.append(CitationOut(
+            source_id=c.get("source_id"), chunk_id=chunk.id, chunk_text=chunk.chunk_text,
+            relevance_score=c.get("relevance_score", 0.0),
+            document_title=chunk.document.title if chunk.document else None,
+            page_number=chunk.page_number, section_label=chunk.section_label,
         ))
-    return QueryResponse(results=results)
+    response = ModelResponse(
+        model=result.get("model") or "unknown", models_used=result.get("models_used") or {},
+        mode=result.get("mode", "qa"), response_text=result["response_text"],
+        confidence_score=result["confidence_score"], refusal_flag=result["refusal_flag"],
+        refusal_reason=result["refusal_reason"], repair_count=result["repair_count"],
+        citations=citations, agent_trace=result["agent_trace"], latency_ms=result["latency_ms"],
+    )
+    return QueryResponse(results=[response])
 
 
 # ============================================================================

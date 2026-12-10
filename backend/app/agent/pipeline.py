@@ -38,7 +38,8 @@ logger = logging.getLogger(__name__)
 class AgentState(TypedDict, total=False):
     query: str
     session_id: str
-    model_used: str
+    model_override: Optional[str]  # force one alias to the front of every task's chain
+    models_used: Dict[str, str]    # task -> alias that actually answered
     company_id: int
     company_name: str
 
@@ -186,6 +187,14 @@ def _cfg(config: Optional[RunnableConfig], key: str) -> Any:
     return ((config or {}).get("configurable") or {}).get(key)
 
 
+async def _llm(state: AgentState, config: Optional[RunnableConfig], task: str, messages, **kwargs):
+    """Call the LLM for `task` via the router's fallback chain. Returns (text, models_used update)."""
+    text, alias = await _cfg(config, "llm_router").acomplete_routed(
+        task, messages, override=state.get("model_override"), **kwargs
+    )
+    return text, {**(state.get("models_used") or {}), task: alias}
+
+
 # ============================================================================
 # Planner
 # ============================================================================
@@ -204,7 +213,6 @@ Use at most 6 steps."""
 
 
 async def planner_node(state: AgentState, config: RunnableConfig = None) -> Dict[str, Any]:
-    llm = _cfg(config, "llm_router")
     query = state.get("query", "")
     mode = state.get("mode", "qa")
     company = state.get("company_name", "the company")
@@ -234,15 +242,12 @@ async def planner_node(state: AgentState, config: RunnableConfig = None) -> Dict
     parts.append(f"Question: {query}\nPlan:")
 
     plan: List[Dict[str, Any]] = []
+    models_used = state.get("models_used") or {}
     try:
-        raw = await llm.acomplete(
-            model=state["model_used"],
-            messages=[
-                {"role": "system", "content": PLANNER_SYSTEM.format(company=company, tools=tools_text)},
-                {"role": "user", "content": "\n\n".join(parts)},
-            ],
-            temperature=0.0,
-        )
+        raw, models_used = await _llm(state, config, "planner", [
+            {"role": "system", "content": PLANNER_SYSTEM.format(company=company, tools=tools_text)},
+            {"role": "user", "content": "\n\n".join(parts)},
+        ], temperature=0.0)
         for step in extract_json(raw, list):
             if isinstance(step, dict) and step.get("tool") in available and isinstance(step.get("inputs", {}), dict):
                 plan.append({"tool": step["tool"], "inputs": step.get("inputs", {})})
@@ -253,7 +258,7 @@ async def planner_node(state: AgentState, config: RunnableConfig = None) -> Dict
         plan.insert(0, {"tool": "LOOKUP", "inputs": {"query": query}})
     if mode == "research" and "NEWS_SENTIMENT" in available and not any(s["tool"] == "NEWS_SENTIMENT" for s in plan):
         plan.append({"tool": "NEWS_SENTIMENT", "inputs": {}})
-    return {"plan": plan[:6]}
+    return {"plan": plan[:6], "models_used": models_used}
 
 
 # ============================================================================
@@ -318,7 +323,6 @@ def _next_id(sources: List[Dict[str, Any]], prefix: str) -> str:
 
 
 async def executor_node(state: AgentState, config: RunnableConfig = None) -> Dict[str, Any]:
-    llm = _cfg(config, "llm_router")
     ctx = ToolContext(
         company_id=state["company_id"],
         company_name=state.get("company_name", ""),
@@ -369,12 +373,9 @@ async def executor_node(state: AgentState, config: RunnableConfig = None) -> Dic
     if calc_requests and chunk_sources:
         passages = "\n\n".join(f"[{s['id']}] {s['text'][:2500]}" for s in chunk_sources)
         try:
-            raw = await llm.acomplete(
-                model=state["model_used"],
-                messages=[{"role": "user", "content": CALC_PROMPT.format(
-                    requests="\n".join(f"- {r}" for r in calc_requests), passages=passages)}],
-                temperature=0.0,
-            )
+            raw, models_used = await _llm(state, config, "calc", [{"role": "user", "content": CALC_PROMPT.format(
+                requests="\n".join(f"- {r}" for r in calc_requests), passages=passages)}], temperature=0.0)
+            state = {**state, "models_used": models_used}
             for item in extract_json(raw, list)[:6]:
                 expr, label = str(item.get("expression", "")), str(item.get("label", ""))
                 try:
@@ -399,7 +400,8 @@ async def executor_node(state: AgentState, config: RunnableConfig = None) -> Dic
             f"I couldn't find anything relevant in the documents uploaded for {ctx.company_name}. "
             "Check that the right documents are uploaded and finished processing, or rephrase the question."
         )
-        return {"tool_results": tool_results, "sources": [], "draft_response": draft, "citations": []}
+        return {"tool_results": tool_results, "sources": [], "draft_response": draft, "citations": [],
+                "models_used": state.get("models_used") or {}}
 
     source_text = "\n\n".join(f"[{s['id']}] ({s['label']})\n{s['text']}" for s in sources)
     user_parts = [f"Question: {state.get('query', '')}"]
@@ -411,15 +413,12 @@ async def executor_node(state: AgentState, config: RunnableConfig = None) -> Dic
         user_parts.append(f"Your previous draft was rejected: {state['critic_feedback']}")
     user_parts.append(f"Sources:\n{source_text}")
 
+    models_used = state.get("models_used") or {}
     try:
-        draft = await llm.acomplete(
-            model=state["model_used"],
-            messages=[
-                {"role": "system", "content": ANSWER_SYSTEM.format(company=ctx.company_name)},
-                {"role": "user", "content": "\n\n".join(user_parts)},
-            ],
-            temperature=0.2,
-        )
+        draft, models_used = await _llm(state, config, "answer", [
+            {"role": "system", "content": ANSWER_SYSTEM.format(company=ctx.company_name)},
+            {"role": "user", "content": "\n\n".join(user_parts)},
+        ], temperature=0.2)
         draft = normalize_answer(draft)
     except Exception as e:
         logger.error(f"Answer generation failed: {e}", exc_info=True)
@@ -430,6 +429,7 @@ async def executor_node(state: AgentState, config: RunnableConfig = None) -> Dic
         "sources": sources,
         "draft_response": draft.strip(),
         "citations": citations_from_draft(draft, sources),
+        "models_used": models_used,
     }
 
 
@@ -622,7 +622,7 @@ async def memory_summarizer_node(state: AgentState, config: RunnableConfig = Non
     try:
         async with factory() as db:
             await MemorySystem(llm_router=_cfg(config, "llm_router")).summarize(
-                db=db, session_id=state["session_id"], model=state.get("model_used"),
+                db=db, session_id=state["session_id"], model=state.get("model_override"),
             )
             await db.commit()
     except Exception as e:
@@ -678,15 +678,19 @@ async def run_agent_pipeline(
     *,
     query: str,
     session_id: str,
-    model_used: str,
     company_id: int,
     company_name: str,
     db: Any,
     retriever: Any,
     db_session_factory: Any,
     llm_router: Any,
+    model_override: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run the agent for one model, persist query/response/citations/log, and return the result."""
+    """Run the agent, persist query/response/citations/log, and return the result.
+
+    Models are chosen per task by the router (see config.TASK_TIERS); `model_override`
+    puts one alias first in every chain (for debugging and comparisons).
+    """
     from app import crud
     from app.logging import structured_logger
 
@@ -694,7 +698,8 @@ async def run_agent_pipeline(
     initial: AgentState = {
         "query": query,
         "session_id": session_id,
-        "model_used": model_used,
+        "model_override": model_override,
+        "models_used": {},
         "company_id": company_id,
         "company_name": company_name,
         "repair_count": 0,
@@ -717,6 +722,7 @@ async def run_agent_pipeline(
     except Exception as e:
         logger.error(f"Agent pipeline failed: {e}", exc_info=True)
         return {
+            "model": None, "models_used": {},
             "response_text": f"Error: agent pipeline failed - {e}",
             "confidence_score": 0.0, "refusal_flag": False, "refusal_reason": None,
             "mode": "qa", "citations": [], "repair_count": 0,
@@ -730,7 +736,11 @@ async def run_agent_pipeline(
         response_text = f"{response_text}\n\n_{DISCLAIMER}_"
 
     citations = final.get("citations", [])
+    models_used = final.get("models_used") or {}
+    model_used = models_used.get("answer") or model_override or ("none" if final.get("refusal") else "unknown")
     result = {
+        "model": model_used,
+        "models_used": models_used,
         "response_text": response_text,
         "confidence_score": final.get("confidence_score", 0.0),
         "refusal_flag": final.get("refusal", False),

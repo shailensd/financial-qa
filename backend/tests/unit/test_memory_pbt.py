@@ -61,7 +61,7 @@ async def test_db():
 def mock_llm_router():
     """Create a mock LLM router for testing."""
     router = Mock(spec=LLMRouter)
-    router.acomplete = AsyncMock(return_value="Compressed summary of conversation.")
+    router.acomplete_routed = AsyncMock(return_value=("Compressed summary of conversation.", "fast"))
     return router
 
 
@@ -103,7 +103,7 @@ async def test_memory_summarizer_triggers_every_5_turns(num_turns):
     
     # Create mock LLM router
     mock_router = Mock(spec=LLMRouter)
-    mock_router.acomplete = AsyncMock(return_value="Compressed summary.")
+    mock_router.acomplete_routed = AsyncMock(return_value=("Compressed summary.", "fast"))
     
     memory_system = MemorySystem(llm_router=mock_router)
     session_id = "test-session"
@@ -327,7 +327,7 @@ async def test_summarization_creates_compressed_entries():
     
     # Create mock LLM router
     mock_router = Mock(spec=LLMRouter)
-    mock_router.acomplete = AsyncMock(return_value="Compressed summary.")
+    mock_router.acomplete_routed = AsyncMock(return_value=("Compressed summary.", "fast"))
     
     memory_system = MemorySystem(llm_router=mock_router)
     session_id = "test-session"

@@ -57,8 +57,7 @@ describe('useQuery', () => {
     const payload = {
       session_id: 'test-uuid-1234',
       query_text: "What was Apple's net income in FY2023?",
-      models: ['llama'],
-      company: 'Apple',
+      company_id: 1,
     };
 
     await act(async () => {
@@ -73,7 +72,7 @@ describe('useQuery', () => {
     expect(result.current.error).toBeNull();
     expect(result.current.history).toHaveLength(1);
     expect(result.current.history[0].query_text).toBe(payload.query_text);
-    expect(result.current.history[0].models).toEqual(payload.models);
+    expect(result.current.history[0].company_id).toEqual(payload.company_id);
   });
 
   it('should handle multi-model queries', async () => {
@@ -111,8 +110,7 @@ describe('useQuery', () => {
     const payload = {
       session_id: 'test-uuid-1234',
       query_text: 'What was Apple revenue?',
-      models: ['llama', 'gemini'],
-      company: 'Apple',
+      company_id: 1,
     };
 
     await act(async () => {
@@ -158,8 +156,7 @@ describe('useQuery', () => {
     const payload = {
       session_id: 'test-uuid-1234',
       query_text: 'Test query',
-      models: ['llama'],
-      company: 'Apple',
+      company_id: 1,
     };
 
     // Start submission
@@ -192,8 +189,7 @@ describe('useQuery', () => {
     const payload = {
       session_id: 'test-uuid-1234',
       query_text: 'Test query',
-      models: ['llama'],
-      company: 'Apple',
+      company_id: 1,
     };
 
     await act(async () => {
@@ -214,8 +210,7 @@ describe('useQuery', () => {
     const payload = {
       // Missing session_id
       query_text: 'Test query',
-      models: ['llama'],
-      company: 'Apple',
+      company_id: 1,
     };
 
     await act(async () => {
@@ -233,8 +228,7 @@ describe('useQuery', () => {
     const payload = {
       session_id: 'test-uuid-1234',
       query_text: '   ', // Empty/whitespace only
-      models: ['llama'],
-      company: 'Apple',
+      company_id: 1,
     };
 
     await act(async () => {
@@ -243,25 +237,6 @@ describe('useQuery', () => {
 
     expect(result.current.error).toBeTruthy();
     expect(result.current.error.message).toBe('query_text cannot be empty');
-    expect(api.submitQuery).not.toHaveBeenCalled();
-  });
-
-  it('should validate at least one model is selected', async () => {
-    const { result } = renderHook(() => useQuery());
-
-    const payload = {
-      session_id: 'test-uuid-1234',
-      query_text: 'Test query',
-      models: [], // Empty models array
-      company: 'Apple',
-    };
-
-    await act(async () => {
-      await result.current.submit(payload);
-    });
-
-    expect(result.current.error).toBeTruthy();
-    expect(result.current.error.message).toBe('At least one model must be selected');
     expect(api.submitQuery).not.toHaveBeenCalled();
   });
 
@@ -307,8 +282,7 @@ describe('useQuery', () => {
       await result.current.submit({
         session_id: 'test-uuid-1234',
         query_text: 'First query',
-        models: ['llama'],
-        company: 'Apple',
+        company_id: 1,
       });
     });
 
@@ -321,8 +295,7 @@ describe('useQuery', () => {
       await result.current.submit({
         session_id: 'test-uuid-1234',
         query_text: 'Second query',
-        models: ['gemini'],
-        company: 'Apple',
+        company_id: 1,
       });
     });
 
@@ -361,8 +334,7 @@ describe('useQuery', () => {
         await result.current.submit({
           session_id: 'test-uuid-1234',
           query_text: `Query ${i}`,
-          models: ['llama'],
-          company: 'Apple',
+          company_id: 1,
         });
       });
     }
@@ -401,8 +373,7 @@ describe('useQuery', () => {
       await result.current.submit({
         session_id: 'test-uuid-1234',
         query_text: 'Should I buy Apple stock?',
-        models: ['llama'],
-        company: 'Apple',
+        company_id: 1,
       });
     });
 
@@ -428,8 +399,7 @@ describe('useQuery', () => {
       await result.current.submit({
         session_id: 'test-uuid-1234',
         query_text: 'Test query',
-        models: ['llama'],
-        company: 'Apple',
+        company_id: 1,
       });
     });
 
@@ -469,8 +439,7 @@ describe('useQuery', () => {
       await result.current.submit({
         session_id: 'test-uuid-1234',
         query_text: 'First query',
-        models: ['llama'],
-        company: 'Apple',
+        company_id: 1,
       });
     });
 
@@ -483,8 +452,7 @@ describe('useQuery', () => {
       await result.current.submit({
         session_id: 'test-uuid-1234',
         query_text: 'Second query',
-        models: ['llama'],
-        company: 'Apple',
+        company_id: 1,
       });
     });
 

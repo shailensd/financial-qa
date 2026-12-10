@@ -233,17 +233,16 @@ async def score_articles(company_name: str, articles: List[NewsArticle], llm_rou
     """Fill sentiment fields on `articles` in place. Returns the method used."""
     if not articles:
         return "none"
-    model = model or (settings.resolved_default_model if settings else None)
-    if llm_router is not None and model:
+    if llm_router is not None:
         listing = "\n".join(
             f"{i}. {a.title}" + (f" — {a.summary[:300]}" if a.summary else "")
             for i, a in enumerate(articles, start=1)
         )
         try:
-            raw = await llm_router.acomplete(
-                model=model,
-                messages=[{"role": "user", "content": SCORING_PROMPT.format(company=company_name, articles=listing)}],
-                temperature=0.0,
+            raw, model = await llm_router.acomplete_routed(
+                "news_scoring",
+                [{"role": "user", "content": SCORING_PROMPT.format(company=company_name, articles=listing)}],
+                override=model, temperature=0.0,
             )
             by_id = {int(item["id"]): item for item in _extract_json_array(raw) if "id" in item}
             for i, article in enumerate(articles, start=1):
@@ -268,8 +267,8 @@ async def score_articles(company_name: str, articles: List[NewsArticle], llm_rou
     return "lexicon"
 
 
-async def summarize_news(company_name: str, articles: List[NewsArticle], llm_router, model: Optional[str]) -> Optional[str]:
-    if not articles or llm_router is None or not model:
+async def summarize_news(company_name: str, articles: List[NewsArticle], llm_router, model: Optional[str] = None) -> Optional[str]:
+    if not articles or llm_router is None:
         return None
     listing = "\n".join(
         f"- [{a.sentiment_label}] {a.title}" for a in articles[:25]
@@ -280,7 +279,9 @@ async def summarize_news(company_name: str, articles: List[NewsArticle], llm_rou
         f"Headlines:\n{listing}"
     )
     try:
-        return (await llm_router.acomplete(model=model, messages=[{"role": "user", "content": prompt}], temperature=0.2)).strip()
+        text, _ = await llm_router.acomplete_routed(
+            "news_summary", [{"role": "user", "content": prompt}], override=model, temperature=0.2)
+        return text.strip()
     except Exception as e:
         logger.warning(f"News summary failed: {e}")
         return None
@@ -357,7 +358,6 @@ async def refresh_company_news(db, company: Company, llm_router=None, model: Opt
         if created:
             new_articles.append(article)
 
-    model = model or settings.resolved_default_model
     method = await score_articles(company.name, new_articles, llm_router, model)
 
     recent = await crud.list_news(db, company.id, limit=limit)

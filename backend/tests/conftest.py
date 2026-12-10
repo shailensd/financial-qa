@@ -15,7 +15,8 @@ from typing import Callable, Dict, List, Optional
 _TEST_ENV = {
     "DATABASE_URL": "sqlite+aiosqlite:///:memory:",
     "LLM_MODELS": "fast=groq/test-fast,smart=gemini/test-smart,local=ollama/test-local",
-    "DEFAULT_MODEL": "fast",
+    "FAST_MODELS": "fast,smart",
+    "SMART_MODELS": "smart,fast",
     "GROQ_API_KEY": "test-groq-key",
     "GEMINI_API_KEY": "test-gemini-key",
     "OPENAI_API_KEY": "",
@@ -82,6 +83,11 @@ class FakeLLM:
 
     async def acomplete(self, model, messages, **kwargs):
         return self.complete(model, messages, **kwargs)
+
+    async def acomplete_routed(self, task, messages, *, override=None, **kwargs):
+        """Mimics LLMRouter routing: reports the alias the test env's tiers would pick."""
+        alias = override or ("smart" if task in ("calc", "answer") else "fast")
+        return self.complete(alias, messages, task=task, **kwargs), alias
 
 
 # ----------------------------------------------------------------------------
